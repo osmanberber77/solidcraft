@@ -1,0 +1,13 @@
+[package]
+name = "solidcraft-feature-simulation"
+description = "SolidCraft simulation core: study data model, Elmer FEM .sif writer, and VTU result reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
