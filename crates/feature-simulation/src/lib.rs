@@ -49,13 +49,7 @@ impl Material {
     /// Typical structural steel in SI units.
     #[must_use]
     pub fn steel() -> Self {
-        Self {
-            name: "Steel".into(),
-            young_modulus_pa: 210e9,
-            poisson_ratio: 0.30,
-            density_kg_m3: 7850.0,
-            yield_strength_pa: Some(250e6),
-        }
+        Self { name: "Steel".into(), young_modulus_pa: 210e9, poisson_ratio: 0.30, density_kg_m3: 7850.0, yield_strength_pa: Some(250e6) }
     }
 
     /// Checks that all material constants are finite and physically valid.
