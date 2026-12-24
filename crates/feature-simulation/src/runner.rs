@@ -78,8 +78,8 @@ pub fn run_linear_static(study: &Study, step_path: &Path, work_dir: &Path, tools
     run_silent(elmer_grid, &["14", "2", "case.msh", "-out", &study.mesh_dir], work_dir, "ElmerGrid")?;
     run_silent(elmer_solver, &["case.sif"], work_dir, "ElmerSolver")?;
 
-    let vtu_path = find_vtu_output(&results_path)
-        .ok_or_else(|| StudyError::Vtu(format!("ElmerSolver produced no .vtu file in {}", results_path.display())))?;
+    let vtu_path =
+        find_vtu_output(&results_path).ok_or_else(|| StudyError::Vtu(format!("ElmerSolver produced no .vtu file in {}", results_path.display())))?;
     let xml = std::fs::read_to_string(&vtu_path).map_err(|e| StudyError::Vtu(format!("could not read {}: {e}", vtu_path.display())))?;
     read_ascii_vtu(&xml)
 }
