@@ -225,8 +225,8 @@ const STANDARD_GAP_THICKNESSES: [f64; 12] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 
 fn looks_like_profile_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     const MARKERS: &[&str] = &[
-        "10056", "10219", "10210", "10365", "10025", "1025", "30245", "3192", "SHS", "RHS", "CHS", "IPE", "HEA", "HEB", "HEM", "UPN", "UPE",
-        "PFC", "HSS", "RSC",
+        "10056", "10219", "10210", "10365", "10025", "1025", "30245", "3192", "SHS", "RHS", "CHS", "IPE", "HEA", "HEB", "HEM", "UPN", "UPE", "PFC",
+        "HSS", "RSC",
     ];
     if MARKERS.iter().any(|m| up.contains(m)) {
         return true;
@@ -354,10 +354,7 @@ impl Default for NestingPanel {
             body_quantities: BTreeMap::new(),
             body_thicknesses: BTreeMap::new(),
             body_materials: BTreeMap::new(),
-            gap_by_thickness: STANDARD_GAP_THICKNESSES
-                .iter()
-                .map(|&t| ((t * 100.0).round() as i64, default_gap_for_thickness_mm(t)))
-                .collect(),
+            gap_by_thickness: STANDARD_GAP_THICKNESSES.iter().map(|&t| ((t * 100.0).round() as i64, default_gap_for_thickness_mm(t))).collect(),
             disabled_bodies: BTreeSet::new(),
             removed_bodies: BTreeSet::new(),
             body_col_widths: [200.0, 92.0, 72.0, 58.0, 60.0],
@@ -482,14 +479,7 @@ fn add_dxf_single(panel: &mut NestingPanel, trimmed: &str) -> usize {
             let detected_thickness_mm = detect_thickness_from_path(trimmed);
             let detected_material = detect_material_from_path(trimmed);
             let key = format!("dxf:{trimmed}");
-            panel.dxf_files.push(DxfEntry {
-                path: trimmed.to_string(),
-                name,
-                quantity: qty,
-                detected_thickness_mm,
-                detected_material,
-                layers,
-            });
+            panel.dxf_files.push(DxfEntry { path: trimmed.to_string(), name, quantity: qty, detected_thickness_mm, detected_material, layers });
             panel.preview_cache.remove(&key);
             panel.selected_preview = Some(key);
             panel.error = None;
@@ -565,12 +555,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(&c) = memo.get(&comp) {
                 return c;
             }
-            let sum: usize = parents_of
-                .get(&comp)
-                .into_iter()
-                .flatten()
-                .map(|&p| comp_qty(p, parents_of, memo, depth + 1))
-                .sum();
+            let sum: usize = parents_of.get(&comp).into_iter().flatten().map(|&p| comp_qty(p, parents_of, memo, depth + 1)).sum();
             let qty = sum.max(1);
             memo.insert(comp, qty);
             qty
@@ -1780,11 +1765,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let rounded_t = (raw_t * 100.0).round() / 100.0;
             let rule_name = format!("Auto {rounded_t:.2}mm");
             let rule_exists = app.session.doc.sheet.rules.iter().any(|r| r.name == rule_name);
-            let params = if rule_exists {
-                json!({ "body": body_name, "rule": rule_name })
-            } else {
-                json!({ "body": body_name, "new_rule": rule_name })
-            };
+            let params =
+                if rule_exists { json!({ "body": body_name, "rule": rule_name }) } else { json!({ "body": body_name, "new_rule": rule_name }) };
             if app.session.execute("sheet.recognize", &params).is_ok() {
                 let auto_qty = instance_counts.get(body_name).copied().unwrap_or(1).max(1);
                 let detected_mat = app
@@ -1907,11 +1889,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         let mut by_key: BTreeMap<(i64, String), (f64, String, Vec<NestPart>)> = BTreeMap::new();
                         for p in parts {
                             let t_val = if group_by_t { id_thickness.get(&p.id).copied().unwrap_or(default_t) } else { default_t };
-                            let m_val = if group_by_m {
-                                id_material.get(&p.id).cloned().unwrap_or_else(|| default_mat.clone())
-                            } else {
-                                default_mat.clone()
-                            };
+                            let m_val =
+                                if group_by_m { id_material.get(&p.id).cloned().unwrap_or_else(|| default_mat.clone()) } else { default_mat.clone() };
                             let key = (if group_by_t { (t_val * 100.0).round() as i64 } else { 0 }, m_val.clone());
                             let entry = by_key.entry(key).or_insert_with(|| (t_val, m_val, Vec::new()));
                             entry.2.push(p);
