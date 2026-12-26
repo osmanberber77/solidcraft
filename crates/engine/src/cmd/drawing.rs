@@ -769,8 +769,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DrawingSetParams = crate::schema::read(cmd, p)?;
     s.edit_drawing(cmd, |d| {
         if let Some(profile) = request.profile {
+            let standard_changed = d.drafting_profile().id != profile.0.id;
             d.drafting_profile = Some(profile.0);
-            d.use_profile_zones();
+            if standard_changed {
+                d.use_profile_zones();
+            }
         }
         if let Some(name) = request.name {
             d.name = name;
