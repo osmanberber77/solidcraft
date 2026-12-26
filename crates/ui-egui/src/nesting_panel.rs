@@ -161,6 +161,88 @@ fn preset_rotations(idx: usize) -> Option<&'static [f64]> {
     }
 }
 
+/// Detects a common sheet-metal material grade from a body name, filename, or parent folder name.
+fn parse_material_from_text(text: &str) -> Option<String> {
+    let up = text.to_ascii_uppercase();
+    if up.contains("316L") || up.contains("AISI316") || up.contains("AISI 316") || up.contains("1.4404") || up.contains("1.4401") {
+        Some("AISI 316L".into())
+    } else if up.contains("304L") || up.contains("304") || up.contains("INOX") || up.contains("STAINLESS") || up.contains("1.4301") {
+        Some("AISI 304".into())
+    } else if up.contains("S355") || up.contains("ST52") {
+        Some("S355JR".into())
+    } else if up.contains("S235") || up.contains("ST37") || up.contains("DC01") || up.contains("DKP") || up.contains("HRP") {
+        Some("S235JR".into())
+    } else if up.contains("6061") {
+        Some("Al 6061".into())
+    } else if up.contains("5052") || up.contains("ALUMIN") || up.contains("ALMG3") || up.contains("5754") {
+        Some("Al 5052".into())
+    } else if up.contains("GALV") || up.contains("DX51") || up.contains("SGCC") {
+        Some("Galvanized".into())
+    } else {
+        None
+    }
+}
+
+/// Detects material from a DXF path by checking the filename first, then its parent folder name.
+fn detect_material_from_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        && let Some(m) = parse_material_from_text(stem)
+    {
+        return Some(m);
+    }
+    if let Some(folder) = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str())
+        && let Some(m) = parse_material_from_text(folder)
+    {
+        return Some(m);
+    }
+    None
+}
+
+/// Standard industrial fiber-laser part-to-part gap / kerf defaults (mm) by sheet thickness.
+fn default_gap_for_thickness_mm(t_mm: f64) -> f64 {
+    if t_mm <= 2.0 {
+        3.0
+    } else if t_mm <= 3.0 {
+        4.0
+    } else if t_mm <= 5.0 {
+        5.0
+    } else if t_mm <= 8.0 {
+        6.0
+    } else if t_mm <= 12.0 {
+        8.0
+    } else if t_mm <= 15.0 {
+        10.0
+    } else {
+        12.0
+    }
+}
+
+const STANDARD_GAP_THICKNESSES: [f64; 12] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0];
+
+/// Returns `true` when a body name looks like a standard structural steel profile (angle, tube,
+/// beam, channel) rather than a sheet-metal part so STEP recognition can skip it cleanly.
+fn looks_like_profile_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    const MARKERS: &[&str] = &[
+        "10056", "10219", "10210", "10365", "10025", "1025", "30245", "3192", "SHS", "RHS", "CHS", "IPE", "HEA", "HEB", "HEM", "UPN", "UPE",
+        "PFC", "HSS", "RSC",
+    ];
+    if MARKERS.iter().any(|m| up.contains(m)) {
+        return true;
+    }
+    // Common angle/profile prefixes like "L50x50x5" or "L 25x25x3".
+    for token in up.split(|c: char| !c.is_alphanumeric() && c != 'X') {
+        if let Some(rest) = token.strip_prefix('L')
+            && rest.contains('X')
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// One imported DXF file entry in the nesting list.
 #[derive(Clone, Debug)]
 pub struct DxfEntry {
@@ -168,6 +250,7 @@ pub struct DxfEntry {
     pub name: String,
     pub quantity: usize,
     pub detected_thickness_mm: Option<f64>,
+    pub detected_material: Option<String>,
     pub layers: BTreeMap<String, String>,
 }
 
@@ -175,7 +258,7 @@ struct RunningJob {
     progress: Arc<Mutex<(usize, usize)>>,
     snapshot: Arc<Mutex<Option<Value>>>,
     cancel: Arc<AtomicBool>,
-    rx: std::sync::mpsc::Receiver<Result<(NestResult, Vec<(f64, f64)>, Vec<f64>), String>>,
+    rx: std::sync::mpsc::Receiver<Result<(NestResult, Vec<(f64, f64)>, Vec<f64>, Vec<String>), String>>,
     started: std::time::Instant,
 }
 
@@ -198,6 +281,7 @@ pub struct NestingPanel {
     pub thickness_mm: f64,
     pub use_inches: bool,
     pub group_by_thickness: bool,
+    pub group_by_material: bool,
     pub material: String,
     pub margin_x: f64,
     pub margin_y: f64,
@@ -208,10 +292,16 @@ pub struct NestingPanel {
     pub custom_presets: Vec<(String, f64, f64)>,
     pub body_quantities: BTreeMap<String, usize>,
     pub body_thicknesses: BTreeMap<String, f64>,
+    pub body_materials: BTreeMap<String, String>,
+    pub gap_by_thickness: BTreeMap<i64, f64>,
+    pub disabled_bodies: BTreeSet<String>,
     pub removed_bodies: BTreeSet<String>,
+    pub body_col_widths: [f32; 5],
+    pub body_table_h: f32,
     pub dxf_files: Vec<DxfEntry>,
     pub dxf_path_input: String,
     pub active_sheet: usize,
+    pub active_group_filter: Option<(i64, String)>,
     pub selected_preview: Option<String>,
     pub show_part_preview: bool,
     preview_cache: BTreeMap<String, Result<NestPart, String>>,
@@ -230,6 +320,7 @@ pub struct NestingPanel {
     pub last_sheet_spec: Option<SheetSpec>,
     pub last_sheet_dims: Vec<(f64, f64)>,
     pub last_sheet_thicknesses: Vec<f64>,
+    pub last_sheet_materials: Vec<String>,
     pub last_requested: BTreeMap<String, usize>,
     pub error: Option<String>,
     pub status: Option<String>,
@@ -251,6 +342,7 @@ impl Default for NestingPanel {
             thickness_mm: 2.0,
             use_inches: false,
             group_by_thickness: false,
+            group_by_material: false,
             material: "AISI 304".into(),
             margin_x: 10.0,
             margin_y: 10.0,
@@ -261,10 +353,19 @@ impl Default for NestingPanel {
             custom_presets: Vec::new(),
             body_quantities: BTreeMap::new(),
             body_thicknesses: BTreeMap::new(),
+            body_materials: BTreeMap::new(),
+            gap_by_thickness: STANDARD_GAP_THICKNESSES
+                .iter()
+                .map(|&t| ((t * 100.0).round() as i64, default_gap_for_thickness_mm(t)))
+                .collect(),
+            disabled_bodies: BTreeSet::new(),
             removed_bodies: BTreeSet::new(),
+            body_col_widths: [200.0, 92.0, 72.0, 58.0, 60.0],
+            body_table_h: 210.0,
             dxf_files: Vec::new(),
             dxf_path_input: String::new(),
             active_sheet: 0,
+            active_group_filter: None,
             selected_preview: None,
             show_part_preview: true,
             preview_cache: BTreeMap::new(),
@@ -282,6 +383,7 @@ impl Default for NestingPanel {
             last_sheet_spec: None,
             last_sheet_dims: Vec::new(),
             last_sheet_thicknesses: Vec::new(),
+            last_sheet_materials: Vec::new(),
             last_requested: BTreeMap::new(),
             error: None,
             status: None,
@@ -294,8 +396,10 @@ impl NestingPanel {
     fn reset_job(&mut self) {
         self.dxf_files.clear();
         self.dxf_path_input.clear();
+        self.disabled_bodies.clear();
         self.removed_bodies.clear();
         self.active_sheet = 0;
+        self.active_group_filter = None;
         self.selected_preview = None;
         self.preview_cache.clear();
         self.last_result = None;
@@ -303,6 +407,7 @@ impl NestingPanel {
         self.last_sheet_spec = None;
         self.last_sheet_dims.clear();
         self.last_sheet_thicknesses.clear();
+        self.last_sheet_materials.clear();
         self.last_requested.clear();
         self.error = None;
         self.status = Some("Started new nesting job.".into());
@@ -375,8 +480,16 @@ fn add_dxf_single(panel: &mut NestingPanel, trimmed: &str) -> usize {
             let name = std::path::Path::new(trimmed).file_stem().and_then(|s| s.to_str()).unwrap_or("DXF").to_string();
             let qty = parse_quantity_from_name(&name).unwrap_or(1);
             let detected_thickness_mm = detect_thickness_from_path(trimmed);
+            let detected_material = detect_material_from_path(trimmed);
             let key = format!("dxf:{trimmed}");
-            panel.dxf_files.push(DxfEntry { path: trimmed.to_string(), name, quantity: qty, detected_thickness_mm, layers });
+            panel.dxf_files.push(DxfEntry {
+                path: trimmed.to_string(),
+                name,
+                quantity: qty,
+                detected_thickness_mm,
+                detected_material,
+                layers,
+            });
             panel.preview_cache.remove(&key);
             panel.selected_preview = Some(key);
             panel.error = None;
@@ -433,14 +546,65 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
 
-    // Keep design sheet-metal body list synchronized with the active model (respecting removed bodies).
-    let all_sheet_bodies: Vec<String> = app.session.model.state().surface_sheets.iter().map(|s| s.body.clone()).collect();
+    // Compute exact placement counts per component ID by walking `doc.occurrences` upward to root `0`
+    // (memoized DAG walk: if a subassembly is placed 3× and a part sits inside it 2×, total = 6),
+    // then map each body name (`frame.0`) via its owning component ID (`frame.1: u64`).
+    let (instance_counts, total_frames, total_occurrences, all_sheet_bodies): (BTreeMap<String, usize>, usize, usize, Vec<String>) = {
+        let state = app.session.model.state();
+        let frames = app.session.doc.body_frames(&state);
+        let frames_len = frames.len();
+        let occ_len = app.session.doc.occurrences.len();
+        let mut parents_of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for occ in &app.session.doc.occurrences {
+            parents_of.entry(occ.component).or_default().push(occ.parent);
+        }
+        fn comp_qty(comp: u64, parents_of: &BTreeMap<u64, Vec<u64>>, memo: &mut BTreeMap<u64, usize>, depth: usize) -> usize {
+            if comp == 0 || depth > 64 {
+                return usize::from(comp == 0);
+            }
+            if let Some(&c) = memo.get(&comp) {
+                return c;
+            }
+            let sum: usize = parents_of
+                .get(&comp)
+                .into_iter()
+                .flatten()
+                .map(|&p| comp_qty(p, parents_of, memo, depth + 1))
+                .sum();
+            let qty = sum.max(1);
+            memo.insert(comp, qty);
+            qty
+        }
+        let mut memo: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for frame in &frames {
+            let qty = comp_qty(frame.1, &parents_of, &mut memo, 0);
+            counts.entry(frame.0.clone()).and_modify(|v| *v = (*v).max(qty)).or_insert(qty);
+        }
+        let bodies = state.surface_sheets.iter().map(|s| s.body.clone()).collect();
+        (counts, frames_len, occ_len, bodies)
+    };
     for body in &all_sheet_bodies {
-        panel.body_quantities.entry(body.clone()).or_insert(1);
+        let auto_qty = instance_counts.get(body).copied().unwrap_or(1).max(1);
+        panel.body_quantities.entry(body.clone()).or_insert(auto_qty);
+        if !panel.body_materials.contains_key(body) {
+            let detected = app
+                .session
+                .doc
+                .materials
+                .get(body)
+                .cloned()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| parse_material_from_text(body))
+                .unwrap_or_else(|| panel.material.clone());
+            panel.body_materials.insert(body.clone(), detected);
+        }
     }
     let sheet_bodies: Vec<String> = all_sheet_bodies.into_iter().filter(|b| !panel.removed_bodies.contains(b)).collect();
 
     let mut run_now = false;
+    let mut recognize_sheet_now = false;
+    let mut sync_qty_now = false;
     let mut export_dxf_now = false;
     let mut export_pdf_now = false;
     let mut browse_dxf_now = false;
@@ -462,8 +626,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let was_cancelled = job.cancel.load(Ordering::Relaxed);
             panel.job = None;
             match outcome {
-                Ok((res, dims, thicknesses)) => {
+                Ok((res, dims, thicknesses, materials)) => {
                     panel.active_sheet = 0;
+                    panel.active_group_filter = None;
                     panel.error = None;
                     let cut_str = if panel.use_inches {
                         format!("{:.2} ft", res.total_cut_length_mm() / 304.8)
@@ -482,6 +647,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     panel.last_result = Some(result_to_json(&res));
                     panel.last_sheet_dims = dims;
                     panel.last_sheet_thicknesses = thicknesses;
+                    panel.last_sheet_materials = materials;
                     panel.last_nest = Some(res);
                 }
                 Err(err) => {
@@ -496,9 +662,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
     ui_kit::Container::new(ctx, ui_kit::Surface::Feature)
         .window("2D Nesting Studio")
+        .id(egui::Id::unique("nesting_studio_v3"))
         .open(&mut open)
         .resizable(true)
-        .default_size(vec2(1080.0, 680.0))
+        .default_size(vec2(1140.0, 700.0))
         .min_size(vec2(760.0, 480.0))
         .show(ctx, |ui| {
             // Modern top action + KPI pill bar
@@ -594,104 +761,218 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
 
                 card_frame().show(left, |ui| {
-                    ui_kit::section_heading(ui, "Sheet Stock (checked sizes & qty, 0 = ∞)");
-                    let mut remove_stock: Option<usize> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, row) in panel.stock_sheets.iter_mut().enumerate() {
-                            egui::Frame::NONE
-                                .stroke(Stroke::new(1.0, if row.enabled { t.accent } else { t.border }))
-                                .corner_radius(4.0)
-                                .inner_margin(egui::Margin::symmetric(5, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut row.enabled, format!("{:.0}×{:.0}", row.width, row.height));
-                                        ui.add_sized([42.0, 17.0], egui::DragValue::new(&mut row.quantity).range(0..=10_000).prefix("×"))
-                                            .on_hover_text("Stock sheet count (0 = unlimited)");
-                                        if row.custom && ui.small_button("×").on_hover_text("Remove custom sheet size").clicked() {
-                                            remove_stock = Some(idx);
-                                        }
-                                    });
-                                });
+                    // Populate gap defaults for any newly detected thicknesses from model or DXF files.
+                    let mut detected_ts: BTreeSet<i64> = BTreeSet::new();
+                    for b in &sheet_bodies {
+                        if let Some(&bt) = panel.body_thicknesses.get(b) {
+                            let k = (bt * 100.0).round() as i64;
+                            detected_ts.insert(k);
+                            panel.gap_by_thickness.entry(k).or_insert_with(|| default_gap_for_thickness_mm(bt));
                         }
-                    });
-                    if let Some(idx) = remove_stock {
-                        panel.stock_sheets.remove(idx);
                     }
-                    ui.add_space(3.0);
+                    for entry in &panel.dxf_files {
+                        if let Some(dt) = entry.detected_thickness_mm {
+                            let k = (dt * 100.0).round() as i64;
+                            detected_ts.insert(k);
+                            panel.gap_by_thickness.entry(k).or_insert_with(|| default_gap_for_thickness_mm(dt));
+                        }
+                    }
+                    let card_w = ui.available_width();
+                    let side_by_side = card_w >= 680.0;
+                    let draw_stock_controls = |ui: &mut egui::Ui, panel: &mut NestingPanel| {
+                        ui_kit::section_heading(ui, "Sheet Stock (checked sizes & qty, 0 = ∞)");
+                        let mut remove_stock: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, row) in panel.stock_sheets.iter_mut().enumerate() {
+                                egui::Frame::NONE
+                                    .stroke(Stroke::new(1.0, if row.enabled { t.accent } else { t.border }))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut row.enabled, format!("{:.0}×{:.0}", row.width, row.height));
+                                            ui.add_sized([42.0, 17.0], egui::DragValue::new(&mut row.quantity).range(0..=10_000).prefix("×"))
+                                                .on_hover_text("Stock sheet count (0 = unlimited)");
+                                            if row.custom && ui.small_button("×").on_hover_text("Remove custom sheet size").clicked() {
+                                                remove_stock = Some(idx);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                        if let Some(idx) = remove_stock {
+                            panel.stock_sheets.remove(idx);
+                        }
+                        ui.add_space(3.0);
 
-                    egui::Grid::new("nesting_sheet_grid")
-                        .num_columns(5)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Add W (mm)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.sheet_width).range(10.0..=10_000.0).speed(5.0));
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Add H (mm)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.sheet_height).range(10.0..=10_000.0).speed(5.0));
-                            if ui.small_button("+ Add Size").on_hover_text("Add custom W×H to stock list").clicked() {
-                                let w = panel.sheet_width;
-                                let h = panel.sheet_height;
-                                if let Some(existing) = panel.stock_sheets.iter_mut().find(|r| (r.width - w).abs() < 0.1 && (r.height - h).abs() < 0.1) {
-                                    existing.enabled = true;
+                        egui::Grid::new("nesting_sheet_grid")
+                            .num_columns(5)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Add W (mm)"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.sheet_width).range(10.0..=10_000.0).speed(5.0));
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Add H (mm)"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.sheet_height).range(10.0..=10_000.0).speed(5.0));
+                                if ui.small_button("+ Add Size").on_hover_text("Add custom W×H to stock list").clicked() {
+                                    let w = panel.sheet_width;
+                                    let h = panel.sheet_height;
+                                    if let Some(existing) = panel.stock_sheets.iter_mut().find(|r| (r.width - w).abs() < 0.1 && (r.height - h).abs() < 0.1) {
+                                        existing.enabled = true;
+                                    } else {
+                                        panel.stock_sheets.push(SheetStockRow { enabled: true, width: w, height: h, quantity: 0, custom: true });
+                                    }
+                                }
+                                ui.end_row();
+
+                                let t_label = if panel.group_by_thickness { "Default t (mm)" } else { "Thickness (mm)" };
+                                ui.add_sized([92.0, 20.0], egui::Label::new(t_label))
+                                    .on_hover_text("Used as default thickness when a part has no detected thickness");
+                                ui.add_sized(
+                                    [70.0, 20.0],
+                                    egui::DragValue::new(&mut panel.thickness_mm).range(0.1..=200.0).speed(0.1).fixed_decimals(2),
+                                );
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Max sheets (0=∞)"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.max_sheets).range(0..=1000));
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Margin W (mm)"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.margin_x).range(0.0..=500.0).speed(0.5));
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Margin H (mm)"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.margin_y).range(0.0..=500.0).speed(0.5));
+                                ui.label("");
+                                ui.end_row();
+
+                                let gap_label = if panel.group_by_thickness { "Fallback Gap" } else { "Kerf / Gap (mm)" };
+                                ui.add_sized([92.0, 20.0], egui::Label::new(gap_label))
+                                    .on_hover_text("When Group by thickness is on, each thickness uses the Gap by Thickness table");
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.spacing).range(0.0..=500.0).speed(0.5));
+                                ui.add_sized([92.0, 20.0], egui::Label::new("Set / Kit Qty"));
+                                ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.set_multiplier).range(1..=10_000).prefix("×"));
+                                if panel.set_multiplier > 1 {
+                                    ui.colored_label(t.accent, format!("all ×{}", panel.set_multiplier));
                                 } else {
-                                    panel.stock_sheets.push(SheetStockRow { enabled: true, width: w, height: h, quantity: 0, custom: true });
+                                    ui.label("");
+                                }
+                                ui.end_row();
+                            });
+
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_sized([92.0, 20.0], egui::Label::new("Material"));
+                            ui.add(egui::TextEdit::singleline(&mut panel.material).desired_width(92.0));
+                            for (mat, _) in MATERIAL_PRESETS {
+                                if ui.selectable_label(panel.material.eq_ignore_ascii_case(mat), mat).clicked() {
+                                    panel.material = mat.to_string();
                                 }
                             }
-                            ui.end_row();
-
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Thickness (mm)"));
-                            ui.add_sized(
-                                [70.0, 20.0],
-                                egui::DragValue::new(&mut panel.thickness_mm).range(0.1..=200.0).speed(0.1).fixed_decimals(2),
-                            );
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Max sheets (0=∞)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.max_sheets).range(0..=1000));
-                            ui.label("");
-                            ui.end_row();
-
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Margin W (mm)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.margin_x).range(0.0..=500.0).speed(0.5));
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Margin H (mm)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.margin_y).range(0.0..=500.0).speed(0.5));
-                            ui.label("");
-                            ui.end_row();
-
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Kerf / Gap (mm)"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.spacing).range(0.0..=500.0).speed(0.5));
-                            ui.add_sized([92.0, 20.0], egui::Label::new("Set / Kit Qty"));
-                            ui.add_sized([70.0, 20.0], egui::DragValue::new(&mut panel.set_multiplier).range(1..=10_000).prefix("×"));
-                            if panel.set_multiplier > 1 {
-                                ui.colored_label(t.accent, format!("all ×{}", panel.set_multiplier));
-                            } else {
-                                ui.label("");
-                            }
-                            ui.end_row();
                         });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_sized([92.0, 20.0], egui::Label::new("Rotation"));
+                            for (idx, label) in ROTATION_LABELS.iter().enumerate() {
+                                if ui.selectable_label(panel.rotation_preset == idx, *label).clicked() {
+                                    panel.rotation_preset = idx;
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_sized([92.0, 20.0], egui::Label::new("Units"));
+                            ui.selectable_value(&mut panel.use_inches, false, "mm");
+                            ui.selectable_value(&mut panel.use_inches, true, "in");
+                            ui.separator();
+                            ui.checkbox(&mut panel.group_by_thickness, "Group by thickness");
+                            ui.checkbox(&mut panel.group_by_material, "Group by material");
+                        });
+                    };
 
-                    ui.add_space(3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([92.0, 20.0], egui::Label::new("Material"));
-                        ui.add(egui::TextEdit::singleline(&mut panel.material).desired_width(92.0));
-                        for (mat, _) in MATERIAL_PRESETS {
-                            if ui.selectable_label(panel.material.eq_ignore_ascii_case(mat), mat).clicked() {
-                                panel.material = mat.to_string();
+                    let draw_gap_table = |ui: &mut egui::Ui, panel: &mut NestingPanel| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("GAP / KERF BY THICKNESS").size(11.0).strong().color(t.text));
+                            if ui
+                                .small_button("Reset Defaults")
+                                .on_hover_text("Reset part-to-part gaps to standard fiber-laser defaults")
+                                .clicked()
+                            {
+                                let keys: Vec<i64> = panel.gap_by_thickness.keys().copied().collect();
+                                for k in keys {
+                                    let t_mm = k as f64 / 100.0;
+                                    panel.gap_by_thickness.insert(k, default_gap_for_thickness_mm(t_mm));
+                                }
                             }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([92.0, 20.0], egui::Label::new("Rotation"));
-                        for (idx, label) in ROTATION_LABELS.iter().enumerate() {
-                            if ui.selectable_label(panel.rotation_preset == idx, *label).clicked() {
-                                panel.rotation_preset = idx;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_sized([92.0, 20.0], egui::Label::new("Units"));
-                        ui.selectable_value(&mut panel.use_inches, false, "mm");
-                        ui.selectable_value(&mut panel.use_inches, true, "in");
-                        ui.separator();
-                        ui.checkbox(&mut panel.group_by_thickness, "Group by thickness");
-                    });
+                        });
+                        ui.add_space(3.0);
+                        let keys: Vec<i64> = if !detected_ts.is_empty() {
+                            detected_ts.iter().copied().collect()
+                        } else {
+                            STANDARD_GAP_THICKNESSES.iter().map(|&t| (t * 100.0).round() as i64).collect()
+                        };
+                        egui::Frame::NONE
+                            .stroke(Stroke::new(1.0, t.border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                // Fixed 2-pair header (`t | Gap | t | Gap`)
+                                egui::Grid::new("nesting_gap_hdr")
+                                    .num_columns(4)
+                                    .spacing([8.0, 2.0])
+                                    .show(ui, |ui| {
+                                        for _ in 0..2 {
+                                            ui.add_sized([54.0, 16.0], egui::Label::new(egui::RichText::new("t (mm)").size(10.0).strong().color(t.text_dim)));
+                                            ui.add_sized([56.0, 16.0], egui::Label::new(egui::RichText::new("Gap (mm)").size(10.0).strong().color(t.text_dim)));
+                                        }
+                                        ui.end_row();
+                                    });
+                                ui.add_space(2.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("nesting_gap_tbl_scroll")
+                                    .max_height(138.0)
+                                    .auto_shrink([false, false])
+                                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("nesting_gap_tbl")
+                                            .num_columns(4)
+                                            .striped(true)
+                                            .spacing([8.0, 3.0])
+                                            .show(ui, |ui| {
+                                                for pair in keys.chunks(2) {
+                                                    for &k in pair {
+                                                        let t_mm = k as f64 / 100.0;
+                                                        let gap = panel
+                                                            .gap_by_thickness
+                                                            .entry(k)
+                                                            .or_insert_with(|| default_gap_for_thickness_mm(t_mm));
+                                                        ui.add_sized(
+                                                            [54.0, 18.0],
+                                                            egui::Label::new(egui::RichText::new(format!("{t_mm:.1}mm")).size(10.5).strong().color(t.accent)),
+                                                        );
+                                                        ui.add_sized(
+                                                            [56.0, 18.0],
+                                                            egui::DragValue::new(gap).range(0.0..=50.0).speed(0.1).fixed_decimals(1),
+                                                        )
+                                                        .on_hover_text(format!("Part gap / kerf for {t_mm:.1} mm sheets (mm)"));
+                                                    }
+                                                    if pair.len() == 1 {
+                                                        ui.label("");
+                                                        ui.label("");
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            });
+                    };
+
+                    if side_by_side {
+                        ui.columns(2, |stock_cols| {
+                            draw_stock_controls(&mut stock_cols[0], &mut panel);
+                            draw_gap_table(&mut stock_cols[1], &mut panel);
+                        });
+                    } else {
+                        draw_stock_controls(ui, &mut panel);
+                        ui.add_space(6.0);
+                        draw_gap_table(ui, &mut panel);
+                    }
+                    let _ = card_w;
                     // Thickness mismatch warning banner for DXF files whose detected thickness differs.
                     let mismatches: usize = panel
                         .dxf_files
@@ -837,54 +1118,214 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     });
 
                     left.add_space(5.0);
-                    left.horizontal(|ui| {
-                        ui.label(egui::RichText::new("SHEET METAL BODIES").small().strong().color(t.text_dim));
-                        if !panel.removed_bodies.is_empty()
-                            && ui.small_button(format!("Restore {}", panel.removed_bodies.len())).clicked()
-                        {
-                            panel.removed_bodies.clear();
-                        }
-                    });
-                    if sheet_bodies.is_empty() {
-                        left.weak("No sheet-metal bodies in this design (you can still nest DXF files below).");
-                    } else {
-                        let mut remove_body: Option<String> = None;
-                        for body in &sheet_bodies {
-                            let qty = panel.body_quantities.entry(body.clone()).or_insert(1);
-                            let body_t = panel.body_thicknesses.entry(body.clone()).or_insert(panel.thickness_mm);
-                            let key = format!("body:{body}");
-                            let is_sel = panel.selected_preview.as_deref() == Some(key.as_str());
-                            left.horizontal(|ui| {
-                                if ui.selectable_label(is_sel, body).on_hover_text("Click to preview shape").clicked() {
-                                    panel.selected_preview = Some(key.clone());
-                                    panel.show_part_preview = true;
+                    let active_body_count = sheet_bodies.iter().filter(|b| !panel.disabled_bodies.contains(*b)).count();
+                    let disabled_body_count = sheet_bodies.len().saturating_sub(active_body_count);
+                    let removed_body_count = panel.removed_bodies.len();
+                    let total_body_pcs: usize = sheet_bodies
+                        .iter()
+                        .filter(|b| !panel.disabled_bodies.contains(*b))
+                        .map(|b| panel.body_quantities.get(b).copied().unwrap_or(1).saturating_mul(panel.set_multiplier.max(1)))
+                        .sum();
+
+                    card_frame().show(left, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("SHEET METAL BODIES").size(12.0).strong().color(t.text));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "· {active_body_count} active ({total_body_pcs} pcs)"
+                                ))
+                                .size(11.0)
+                                .strong()
+                                .color(t.accent),
+                            );
+                            if disabled_body_count > 0 {
+                                ui.label(egui::RichText::new(format!("· {disabled_body_count} off")).size(11.0).color(t.text_dim));
+                            }
+                            if removed_body_count > 0 {
+                                ui.label(egui::RichText::new(format!("· {removed_body_count} removed")).size(11.0).color(t.error));
+                            }
+                            if ui
+                                .add_enabled_ui(!is_running, |ui| ui.small_button("Recognize Sheet Metal (STEP)"))
+                                .inner
+                                .on_hover_text("Scan imported STEP solids, skip standard profiles, and convert sheet-metal parts for 2D nesting")
+                                .clicked()
+                            {
+                                recognize_sheet_now = true;
+                            }
+                            if !sheet_bodies.is_empty()
+                                && ui
+                                    .small_button("Sync Qty")
+                                    .on_hover_text("Update part quantities from assembly occurrence counts")
+                                    .clicked()
+                            {
+                                sync_qty_now = true;
+                            }
+                            if !sheet_bodies.is_empty() {
+                                if disabled_body_count > 0 && ui.small_button("Enable all").clicked() {
+                                    panel.disabled_bodies.clear();
+                                } else if disabled_body_count == 0
+                                    && ui.small_button("Disable all").on_hover_text("Deactivate all sheet bodies without removing them").clicked()
+                                {
+                                    for b in &sheet_bodies {
+                                        panel.disabled_bodies.insert(b.clone());
+                                    }
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add(egui::Button::new(egui::RichText::new("Remove").color(t.error)).small())
-                                        .clicked()
-                                    {
-                                        remove_body = Some(body.clone());
-                                    }
-                                    if panel.set_multiplier > 1 {
-                                        ui.weak(format!("= {}", qty.saturating_mul(panel.set_multiplier)));
-                                    }
-                                    ui.add(egui::DragValue::new(qty).range(0..=10_000).prefix("×"));
-                                    ui.add(egui::DragValue::new(body_t).range(0.1..=200.0).speed(0.1).fixed_decimals(1).suffix("mm"))
-                                        .on_hover_text("Thickness group (mm)");
-                                });
+                            }
+                            if removed_body_count > 0 && ui.small_button(format!("Restore {removed_body_count}")).clicked() {
+                                panel.removed_bodies.clear();
+                            }
+                        });
+
+                        if sheet_bodies.is_empty() {
+                            ui.weak("No sheet-metal bodies in this design (click Recognize Sheet Metal (STEP) or add DXF files below).");
+                        } else {
+                            let w_use = 28.0_f32;
+                            let w_idx = 28.0_f32;
+                            let w_name = panel.body_col_widths[0].clamp(80.0, 520.0);
+                            let w_mat = panel.body_col_widths[1].clamp(64.0, 180.0);
+                            let w_t = panel.body_col_widths[2].clamp(54.0, 140.0);
+                            let w_qty = panel.body_col_widths[3].clamp(46.0, 120.0);
+                            let w_act = panel.body_col_widths[4].clamp(52.0, 110.0);
+
+                            let col_divider = |ui: &mut egui::Ui, width: &mut f32, id_salt: usize| {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(6.0, 18.0), egui::Sense::drag());
+                                if resp.hovered() || resp.dragged() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.5, t.accent));
+                                } else {
+                                    ui.painter().vline(rect.center().x, rect.y_range().shrink(2.0), Stroke::new(1.0, t.border));
+                                }
+                                if resp.dragged() {
+                                    *width = (*width + resp.drag_delta().x).clamp(46.0, 520.0);
+                                }
+                                let _ = id_salt;
+                            };
+
+                            // Pinned resizable column header row
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.add_sized([w_use, 18.0], egui::Label::new(egui::RichText::new("On").size(11.0).strong().color(t.text_dim)));
+                                ui.add_sized([w_idx, 18.0], egui::Label::new(egui::RichText::new("#").size(11.0).strong().color(t.text_dim)));
+                                ui.add_sized([w_name, 18.0], egui::Label::new(egui::RichText::new("Part Name").size(11.0).strong().color(t.text)));
+                                col_divider(ui, &mut panel.body_col_widths[0], 0);
+                                ui.add_sized([w_mat, 18.0], egui::Label::new(egui::RichText::new("Material").size(11.0).strong().color(t.text)));
+                                col_divider(ui, &mut panel.body_col_widths[1], 1);
+                                ui.add_sized([w_t, 18.0], egui::Label::new(egui::RichText::new("t (mm)").size(11.0).strong().color(t.text)));
+                                col_divider(ui, &mut panel.body_col_widths[2], 2);
+                                ui.add_sized([w_qty, 18.0], egui::Label::new(egui::RichText::new("Qty").size(11.0).strong().color(t.text)));
+                                col_divider(ui, &mut panel.body_col_widths[3], 3);
+                                ui.add_sized([w_act, 18.0], egui::Label::new(egui::RichText::new("Action").size(11.0).strong().color(t.text)));
                             });
-                        }
-                        if let Some(body) = remove_body {
-                            panel.removed_bodies.insert(body.clone());
-                            let key = format!("body:{body}");
-                            if panel.selected_preview.as_deref() == Some(key.as_str()) {
-                                panel.selected_preview = None;
+                            ui.separator();
+
+                            let mut remove_body: Option<String> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("nesting_sheet_bodies_scroll")
+                                .max_height(panel.body_table_h.clamp(90.0, 620.0))
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                                .show(ui, |ui| {
+                                    for (idx, body) in sheet_bodies.iter().enumerate() {
+                                        let qty = panel.body_quantities.entry(body.clone()).or_insert(1);
+                                        let body_t = panel.body_thicknesses.entry(body.clone()).or_insert(panel.thickness_mm);
+                                        let body_mat = panel.body_materials.entry(body.clone()).or_insert_with(|| panel.material.clone());
+                                        let key = format!("body:{body}");
+                                        let is_sel = panel.selected_preview.as_deref() == Some(key.as_str());
+                                        let mut is_enabled = !panel.disabled_bodies.contains(body);
+                                        let is_profile = looks_like_profile_name(body);
+                                        let text_color = if !is_enabled {
+                                            t.text_dim
+                                        } else if is_profile {
+                                            Color32::from_rgb(245, 158, 11)
+                                        } else {
+                                            t.text
+                                        };
+
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let cb = ui.add_sized([w_use, 19.0], egui::Checkbox::without_text(&mut is_enabled));
+                                            if cb.changed() {
+                                                if is_enabled {
+                                                    panel.disabled_bodies.remove(body);
+                                                } else {
+                                                    panel.disabled_bodies.insert(body.clone());
+                                                }
+                                            }
+                                            cb.on_hover_text(if is_enabled {
+                                                "Included in nesting (uncheck to deactivate)"
+                                            } else {
+                                                "Deactivated — skipped during nesting"
+                                            });
+                                            ui.add_sized(
+                                                [w_idx, 19.0],
+                                                egui::Label::new(egui::RichText::new((idx + 1).to_string()).size(10.5).color(t.text_dim)),
+                                            );
+                                            let label_text = if is_profile { format!("! {body}") } else { body.clone() };
+                                            let name_btn = egui::Button::new(egui::RichText::new(label_text).size(11.0).color(text_color))
+                                                .selected(is_sel)
+                                                .truncate()
+                                                .frame(is_sel);
+                                            let name_resp = ui.add_sized([w_name + 6.0, 19.0], name_btn).on_hover_text(if is_profile {
+                                                "Looks like a structural profile — uncheck or Remove if it belongs in 1D Profile Nesting"
+                                            } else {
+                                                "Click to preview shape"
+                                            });
+                                            if name_resp.clicked() {
+                                                panel.selected_preview = Some(key.clone());
+                                                panel.show_part_preview = true;
+                                            }
+                                            ui.add_sized([w_mat + 6.0, 19.0], egui::TextEdit::singleline(body_mat))
+                                                .on_hover_text("Material group (auto-detected from model or filename)");
+                                            ui.add_sized(
+                                                [w_t + 6.0, 19.0],
+                                                egui::DragValue::new(body_t).range(0.1..=200.0).speed(0.1).fixed_decimals(1).suffix("mm"),
+                                            )
+                                            .on_hover_text("Thickness group (mm)");
+                                            let qty_resp = ui.add_sized(
+                                                [w_qty + 6.0, 19.0],
+                                                egui::DragValue::new(qty).range(0..=10_000).prefix("×"),
+                                            );
+                                            if panel.set_multiplier > 1 {
+                                                qty_resp.on_hover_text(format!("Effective qty: {}", qty.saturating_mul(panel.set_multiplier)));
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [w_act, 19.0],
+                                                    egui::Button::new(egui::RichText::new("Remove").size(10.5).color(t.error)),
+                                                )
+                                                .clicked()
+                                            {
+                                                remove_body = Some(body.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                            if let Some(body) = remove_body {
+                                panel.removed_bodies.insert(body.clone());
+                                panel.disabled_bodies.remove(&body);
+                                let key = format!("body:{body}");
+                                if panel.selected_preview.as_deref() == Some(key.as_str()) {
+                                    panel.selected_preview = None;
+                                }
                             }
                         }
-                    }
+                    });
 
-                    left.separator();
+                    // Draggable horizontal splitter to resize the Sheet Metal Bodies table height.
+                    let (split_rect, split_resp) = left.allocate_exact_size(vec2(left.available_width(), 8.0), egui::Sense::drag());
+                    let split_hovered = split_resp.hovered() || split_resp.dragged();
+                    if split_hovered {
+                        left.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    }
+                    let line_color = if split_hovered { t.accent } else { t.border };
+                    let cy = split_rect.center().y;
+                    left.painter().hline(split_rect.x_range(), cy, Stroke::new(if split_hovered { 2.0 } else { 1.0 }, line_color));
+                    let grip_w = 24.0;
+                    let cx = split_rect.center().x;
+                    left.painter().hline((cx - grip_w)..=(cx + grip_w), cy, Stroke::new(2.5, if split_hovered { t.accent } else { t.text_dim }));
+                    if split_resp.dragged() {
+                        panel.body_table_h = (panel.body_table_h + split_resp.drag_delta().y).clamp(90.0, 620.0);
+                    }
                     left.label(egui::RichText::new("IMPORTED DXF PARTS").small().strong().color(t.text_dim));
                     left.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut panel.dxf_path_input).hint_text("DXF or folder path").desired_width(180.0));
@@ -1087,23 +1528,189 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     && let Some(sheets) = res["sheets"].as_array()
                     && !sheets.is_empty()
                 {
-                    // Show ALL sheet tabs wrapped cleanly (no horizontal scrollbar covering labels).
-                    right.horizontal_wrapped(|ui| {
-                        for (idx, sr) in sheets.iter().enumerate() {
-                            let util = sr["utilization_pct"].as_f64().unwrap_or(0.0);
-                            let cut_m = sr["cut_length_mm"].as_f64().unwrap_or(0.0) / 1000.0;
-                            let t_mm = panel.last_sheet_thicknesses.get(idx).copied().unwrap_or(panel.thickness_mm);
-                            let label = if panel.group_by_thickness {
-                                format!("S{} · {t_mm:.1}mm ({util:.0}%)", idx + 1)
-                            } else {
-                                format!("S{} ({util:.0}%)", idx + 1)
-                            };
-                            let tip = format!("Sheet {} — t={t_mm:.2} mm — {:.1}% utilization — {:.2} m cut", idx + 1, util, cut_m);
-                            if ui.selectable_label(panel.active_sheet == idx, label).on_hover_text(tip).clicked() {
-                                panel.active_sheet = idx;
-                            }
+                    // Collect `(thickness, material)` groups in sorted order for clean top-level tabs.
+                    let mut group_stats: BTreeMap<(i64, String), (f64, String, usize, f64, f64)> = BTreeMap::new();
+                    let mut distinct_mats: BTreeSet<String> = BTreeSet::new();
+                    for (idx, sr) in sheets.iter().enumerate() {
+                        let t_mm = panel.last_sheet_thicknesses.get(idx).copied().unwrap_or(panel.thickness_mm);
+                        let mat = panel.last_sheet_materials.get(idx).cloned().unwrap_or_else(|| panel.material.clone());
+                        distinct_mats.insert(mat.clone());
+                        let key = ((t_mm * 100.0).round() as i64, mat.clone());
+                        let util = sr["utilization_pct"].as_f64().unwrap_or(0.0);
+                        let cut_m = sr["cut_length_mm"].as_f64().unwrap_or(0.0) / 1000.0;
+                        let entry = group_stats.entry(key).or_insert((t_mm, mat, 0, 0.0, 0.0));
+                        entry.2 += 1;
+                        entry.3 += util;
+                        entry.4 += cut_m;
+                    }
+                    let show_mat_in_tab = distinct_mats.len() > 1;
+                    // If only one group exists, keep filter cleared; if current filter vanished, reset.
+                    if group_stats.len() <= 1 {
+                        panel.active_group_filter = None;
+                    } else if let Some(ref fk) = panel.active_group_filter
+                        && !group_stats.contains_key(fk)
+                    {
+                        panel.active_group_filter = None;
+                    }
+
+                    // Top bar: Thickness / Material Group Matrix (one clean row per material, framed thickness pills).
+                    if group_stats.len() > 1 {
+                        // Organize `(t_key, mat)` entries by material name so each material gets its own clear row.
+                        let mut by_material: BTreeMap<String, Vec<((i64, String), f64, usize, f64, f64)>> = BTreeMap::new();
+                        for (key, &(t_mm, ref mat, count, util_sum, cut_m_sum)) in &group_stats {
+                            by_material.entry(mat.clone()).or_default().push((key.clone(), t_mm, count, util_sum, cut_m_sum));
                         }
-                    });
+                        let row_palette = |mat: &str| -> Color32 {
+                            let up = mat.to_ascii_uppercase();
+                            if up.contains("316") || up.contains("304") || up.contains("STAINLESS") || up.contains("INOX") {
+                                Color32::from_rgb(56, 189, 248) // cyan-blue for stainless
+                            } else if up.contains("GALV") || up.contains("DX51") {
+                                Color32::from_rgb(129, 140, 248) // indigo for galvanized
+                            } else if up.contains("S235") || up.contains("S355") || up.contains("MILD") {
+                                Color32::from_rgb(52, 211, 153) // emerald for carbon steel
+                            } else if up.contains("AL ") || up.contains("ALUMIN") || up.contains("5052") || up.contains("6061") {
+                                Color32::from_rgb(251, 191, 36) // amber for aluminium
+                            } else if up.contains("RUBBER") || up.contains("GLASS") || up.contains("PLASTIC") {
+                                Color32::from_rgb(248, 113, 113) // soft red warning for non-metal
+                            } else {
+                                t.text_dim
+                            }
+                        };
+
+                        egui::Frame::NONE
+                            .fill(t.panel)
+                            .stroke(Stroke::new(1.0, t.border))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(right, |ui| {
+                                ui.horizontal(|ui| {
+                                    let all_sel = panel.active_group_filter.is_none();
+                                    let all_btn = egui::Button::new(
+                                        egui::RichText::new(format!("All ({} sheets)", sheets.len())).strong().size(11.0).color(if all_sel {
+                                            Color32::WHITE
+                                        } else {
+                                            t.text
+                                        }),
+                                    )
+                                    .fill(if all_sel { t.accent } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::new(1.0, if all_sel { t.accent } else { t.border }))
+                                    .corner_radius(4.0);
+                                    if ui.add(all_btn).clicked() {
+                                        panel.active_group_filter = None;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!("· {} material(s) · {} group(s)", by_material.len(), group_stats.len()))
+                                            .size(11.0)
+                                            .color(t.text_dim),
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                let mat_label_w = if show_mat_in_tab { 155.0_f32 } else { 0.0_f32 };
+                                egui::ScrollArea::vertical()
+                                    .id_salt("nesting_group_matrix_scroll")
+                                    .max_height(145.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for (mat_name, items) in &by_material {
+                                            let accent = row_palette(mat_name);
+                                            let mat_total_sheets: usize = items.iter().map(|i| i.2).sum();
+                                            ui.horizontal_top(|ui| {
+                                                if show_mat_in_tab {
+                                                    ui.add_sized(
+                                                        [mat_label_w, 22.0],
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("● {mat_name} ({mat_total_sheets})"))
+                                                                .strong()
+                                                                .size(11.0)
+                                                                .color(accent),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(format!("{mat_name} — {mat_total_sheets} sheet(s) total"));
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                                                    for (key, t_mm, count, util_sum, cut_m_sum) in items {
+                                                        let is_sel = panel.active_group_filter.as_ref() == Some(key);
+                                                        let avg_util = if *count > 0 { util_sum / *count as f64 } else { 0.0 };
+                                                        let pill_label = format!("{t_mm:.1}mm ({count})");
+                                                        let tip = format!(
+                                                            "{mat_name} · {t_mm:.2} mm — {count} sheet(s) — avg {avg_util:.1}% util — {cut_m_sum:.1} m cut"
+                                                        );
+                                                        let btn = egui::Button::new(
+                                                            egui::RichText::new(pill_label).size(11.0).strong().color(if is_sel {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                t.text
+                                                            }),
+                                                        )
+                                                        .fill(if is_sel { accent } else { Color32::TRANSPARENT })
+                                                        .stroke(Stroke::new(1.0, if is_sel { accent } else { t.border }))
+                                                        .corner_radius(4.0);
+                                                        if ui.add(btn).on_hover_text(tip).clicked() {
+                                                            panel.active_group_filter = Some(key.clone());
+                                                            if let Some(first_idx) = (0..sheets.len()).find(|&i| {
+                                                                let st = panel.last_sheet_thicknesses.get(i).copied().unwrap_or(panel.thickness_mm);
+                                                                let sm = panel
+                                                                    .last_sheet_materials
+                                                                    .get(i)
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| panel.material.clone());
+                                                                ((st * 100.0).round() as i64, sm) == *key
+                                                            }) {
+                                                                panel.active_sheet = first_idx;
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                            });
+                        right.add_space(3.0);
+                    }
+
+                    // Filter sheet chips to the active group tab and keep them in a compact scrollable band
+                    // so 100+ sheet assemblies never crush the 2D layout preview canvas.
+                    let visible_indices: Vec<usize> = (0..sheets.len())
+                        .filter(|&idx| {
+                            let Some(ref fk) = panel.active_group_filter else { return true };
+                            let st = panel.last_sheet_thicknesses.get(idx).copied().unwrap_or(panel.thickness_mm);
+                            let sm = panel.last_sheet_materials.get(idx).cloned().unwrap_or_else(|| panel.material.clone());
+                            ((st * 100.0).round() as i64, sm) == *fk
+                        })
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("nesting_sheet_tabs_scroll")
+                        .max_height(88.0)
+                        .auto_shrink([false, true])
+                        .show(right, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                                for (local_num, &idx) in visible_indices.iter().enumerate() {
+                                    let sr = &sheets[idx];
+                                    let util = sr["utilization_pct"].as_f64().unwrap_or(0.0);
+                                    let cut_m = sr["cut_length_mm"].as_f64().unwrap_or(0.0) / 1000.0;
+                                    let t_mm = panel.last_sheet_thicknesses.get(idx).copied().unwrap_or(panel.thickness_mm);
+                                    let mat = panel.last_sheet_materials.get(idx).cloned().unwrap_or_else(|| panel.material.clone());
+                                    let label = if panel.active_group_filter.is_some() {
+                                        format!("S{} ({util:.0}%)", local_num + 1)
+                                    } else if group_stats.len() > 1 {
+                                        format!("S{}·{t_mm:.1} ({util:.0}%)", idx + 1)
+                                    } else {
+                                        format!("S{} ({util:.0}%)", idx + 1)
+                                    };
+                                    let tip = format!("Sheet {} — {mat} · t={t_mm:.2} mm — {:.1}% utilization — {:.2} m cut", idx + 1, util, cut_m);
+                                    if ui.selectable_label(panel.active_sheet == idx, label).on_hover_text(tip).clicked() {
+                                        panel.active_sheet = idx;
+                                    }
+                                }
+                            });
+                        });
+                    right.add_space(2.0);
                     if panel.active_sheet >= sheets.len() {
                         panel.active_sheet = 0;
                     }
@@ -1126,6 +1733,106 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 
     if cancel_now && let Some(job) = &panel.job {
         job.cancel.store(true, Ordering::Relaxed);
+    }
+
+    if sync_qty_now {
+        let mut updated_pcs = 0usize;
+        let mut changed = 0usize;
+        for body in &sheet_bodies {
+            let auto_qty = instance_counts.get(body).copied().unwrap_or(1).max(1);
+            updated_pcs += auto_qty;
+            if panel.body_quantities.get(body).copied() != Some(auto_qty) {
+                panel.body_quantities.insert(body.clone(), auto_qty);
+                changed += 1;
+            }
+        }
+        panel.status = Some(format!(
+            "Synced quantities from assembly: {updated_pcs} total pcs across {} part(s) ({changed} updated; {total_frames} body frame(s), {total_occurrences} occurrence(s)).",
+            sheet_bodies.len()
+        ));
+    }
+
+    if recognize_sheet_now && panel.job.is_none() {
+        let already_sheet: BTreeSet<String> = app.session.model.state().surface_sheets.iter().map(|s| s.body.clone()).collect();
+        let candidates: Vec<String> =
+            app.session.model.state().bodies.iter().map(|b| b.name.clone()).filter(|name| !already_sheet.contains(name)).collect();
+        let mut recognized = 0usize;
+        let mut recognized_pcs = 0usize;
+        let mut skipped_profiles = 0usize;
+        let mut skipped = 0usize;
+        let mut thickness_groups: BTreeSet<i64> = BTreeSet::new();
+        let mut material_groups: BTreeSet<String> = BTreeSet::new();
+        let mut last_t = panel.thickness_mm;
+
+        for body_name in &candidates {
+            if looks_like_profile_name(body_name) {
+                skipped_profiles += 1;
+                continue;
+            }
+            let Ok(measured) = app.session.execute("sheet.measure_body", &json!({ "body": body_name })) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(raw_t) = measured.get("thickness_mm").and_then(Value::as_f64).filter(|t| t.is_finite() && (0.1..=200.0).contains(t)) else {
+                skipped += 1;
+                continue;
+            };
+            let rounded_t = (raw_t * 100.0).round() / 100.0;
+            let rule_name = format!("Auto {rounded_t:.2}mm");
+            let rule_exists = app.session.doc.sheet.rules.iter().any(|r| r.name == rule_name);
+            let params = if rule_exists {
+                json!({ "body": body_name, "rule": rule_name })
+            } else {
+                json!({ "body": body_name, "new_rule": rule_name })
+            };
+            if app.session.execute("sheet.recognize", &params).is_ok() {
+                let auto_qty = instance_counts.get(body_name).copied().unwrap_or(1).max(1);
+                let detected_mat = app
+                    .session
+                    .doc
+                    .materials
+                    .get(body_name)
+                    .cloned()
+                    .filter(|m| !m.trim().is_empty())
+                    .or_else(|| parse_material_from_text(body_name))
+                    .unwrap_or_else(|| panel.material.clone());
+                recognized += 1;
+                recognized_pcs += auto_qty;
+                last_t = rounded_t;
+                thickness_groups.insert((rounded_t * 100.0).round() as i64);
+                material_groups.insert(detected_mat.clone());
+                panel.body_thicknesses.insert(body_name.clone(), rounded_t);
+                panel.body_materials.insert(body_name.clone(), detected_mat);
+                panel.body_quantities.insert(body_name.clone(), auto_qty);
+                panel.removed_bodies.remove(body_name);
+                panel.preview_cache.remove(&format!("body:{body_name}"));
+            } else {
+                skipped += 1;
+            }
+        }
+
+        if recognized > 0 {
+            if thickness_groups.len() > 1 {
+                panel.group_by_thickness = true;
+            } else {
+                panel.thickness_mm = last_t;
+            }
+            if material_groups.len() > 1 {
+                panel.group_by_material = true;
+            }
+            panel.error = None;
+            panel.status = Some(format!(
+                "Recognized {recognized} sheet-metal body(s) ({recognized_pcs} total pcs) across {} thickness / {} material group(s) (skipped {skipped_profiles} profile(s), {skipped} other solid(s)).",
+                thickness_groups.len(),
+                material_groups.len()
+            ));
+        } else if candidates.is_empty() {
+            panel.error = None;
+            panel.status = Some("All solid bodies in this design are already recognized as sheet metal.".into());
+        } else {
+            panel.error = None;
+            panel.status = Some(format!("No uniform-thickness sheet-metal solids found (checked {} body(s)).", candidates.len()));
+        }
     }
 
     if run_now && panel.job.is_none() {
@@ -1173,47 +1880,61 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let cancel_bg = cancel.clone();
                     let margin_x = panel.margin_x;
                     let margin_y = panel.margin_y;
-                    let spacing = panel.spacing;
+                    let fallback_spacing = panel.spacing;
+                    let gap_map = panel.gap_by_thickness.clone();
                     let global_max_sheets = (panel.max_sheets > 0).then_some(panel.max_sheets);
                     let group_by_t = panel.group_by_thickness;
+                    let group_by_m = panel.group_by_material;
                     let default_t = panel.thickness_mm;
+                    let default_mat = panel.material.clone();
 
-                    // Map each part id -> thickness group (mm).
+                    // Map each part id -> (thickness mm, material).
                     let mut id_thickness: BTreeMap<String, f64> = BTreeMap::new();
+                    let mut id_material: BTreeMap<String, String> = BTreeMap::new();
                     for b_name in &sheet_bodies {
                         let t_val = panel.body_thicknesses.get(b_name).copied().unwrap_or(default_t);
+                        let m_val = panel.body_materials.get(b_name).cloned().unwrap_or_else(|| default_mat.clone());
                         id_thickness.insert(b_name.clone(), t_val);
+                        id_material.insert(b_name.clone(), m_val);
                     }
                     for entry in &panel.dxf_files {
                         id_thickness.insert(entry.name.clone(), entry.detected_thickness_mm.unwrap_or(default_t));
+                        id_material.insert(entry.name.clone(), entry.detected_material.clone().unwrap_or_else(|| default_mat.clone()));
                     }
 
-                    // Partition parts into thickness groups when `group_by_thickness` is enabled.
-                    let groups: Vec<(f64, Vec<NestPart>)> = if group_by_t {
-                        let mut by_key: BTreeMap<i64, (f64, Vec<NestPart>)> = BTreeMap::new();
+                    // Partition parts by `(thickness, material)` when grouping is enabled.
+                    let groups: Vec<(f64, String, Vec<NestPart>)> = if group_by_t || group_by_m {
+                        let mut by_key: BTreeMap<(i64, String), (f64, String, Vec<NestPart>)> = BTreeMap::new();
                         for p in parts {
-                            let t_val = id_thickness.get(&p.id).copied().unwrap_or(default_t);
-                            let key = (t_val * 100.0).round() as i64;
-                            let entry = by_key.entry(key).or_insert_with(|| (t_val, Vec::new()));
-                            entry.1.push(p);
+                            let t_val = if group_by_t { id_thickness.get(&p.id).copied().unwrap_or(default_t) } else { default_t };
+                            let m_val = if group_by_m {
+                                id_material.get(&p.id).cloned().unwrap_or_else(|| default_mat.clone())
+                            } else {
+                                default_mat.clone()
+                            };
+                            let key = (if group_by_t { (t_val * 100.0).round() as i64 } else { 0 }, m_val.clone());
+                            let entry = by_key.entry(key).or_insert_with(|| (t_val, m_val, Vec::new()));
+                            entry.2.push(p);
                         }
                         by_key.into_values().collect()
                     } else {
-                        vec![(default_t, parts)]
+                        vec![(default_t, default_mat, parts)]
                     };
 
                     std::thread::spawn(move || {
                         let single_stock = enabled_stock.len() == 1;
                         let run_group =
                             |group_t: f64,
+                             group_mat: String,
                              group_parts: Vec<NestPart>,
                              progress_done: &std::sync::atomic::AtomicUsize,
                              stream_preview: bool|
-                             -> Result<(Vec<SheetResult>, Vec<(f64, f64)>, Vec<f64>, Vec<String>, Vec<_>), String> {
+                             -> Result<(Vec<SheetResult>, Vec<(f64, f64)>, Vec<f64>, Vec<String>, Vec<String>, Vec<_>), String> {
                                 let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
                                 let mut g_sheets: Vec<SheetResult> = Vec::new();
                                 let mut g_dims: Vec<(f64, f64)> = Vec::new();
                                 let mut g_thicknesses: Vec<f64> = Vec::new();
+                                let mut g_materials: Vec<String> = Vec::new();
                                 let mut g_area = 0.0_f64;
                                 let mut remaining_parts = group_parts;
                                 let mut last_unplaced: Vec<String> = Vec::new();
@@ -1230,6 +1951,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         global_max_sheets
                                     } else {
                                         None
+                                    };
+                                    let t_key = (group_t * 100.0).round() as i64;
+                                    let spacing = if group_by_t {
+                                        gap_map.get(&t_key).copied().unwrap_or_else(|| default_gap_for_thickness_mm(group_t))
+                                    } else {
+                                        fallback_spacing
                                     };
                                     let spec = SheetSpec { width: row.width, height: row.height, margin_x, margin_y, spacing, max_sheets: cap };
                                     let step_res = nest_parts_live(&spec, &remaining_parts, |done, _tot, sheets| {
@@ -1280,6 +2007,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                                 s.index = base_idx + s.index;
                                                 g_dims.push((spec.width, spec.height));
                                                 g_thicknesses.push(group_t);
+                                                g_materials.push(group_mat.clone());
                                                 g_area += spec.width * spec.height;
                                                 g_sheets.push(s);
                                             }
@@ -1304,31 +2032,32 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         }
                                     }
                                 }
-                                Ok((g_sheets, g_dims, g_thicknesses, last_unplaced, last_unplaced_reasons))
+                                Ok((g_sheets, g_dims, g_thicknesses, g_materials, last_unplaced, last_unplaced_reasons))
                             };
 
                         let progress_done = std::sync::atomic::AtomicUsize::new(0);
                         let group_outcomes: Vec<Result<_, String>> = if groups.len() > 1 {
-                            // Run thickness groups in parallel across CPU cores!
+                            // Run thickness/material groups in parallel across CPU cores!
                             std::thread::scope(|scope| {
                                 let handles: Vec<_> = groups
                                     .into_iter()
                                     .enumerate()
-                                    .map(|(gi, (gt, gp))| {
+                                    .map(|(gi, (gt, gm, gp))| {
                                         let pd = &progress_done;
                                         let stream = gi == 0;
-                                        scope.spawn(move || run_group(gt, gp, pd, stream))
+                                        scope.spawn(move || run_group(gt, gm, gp, pd, stream))
                                     })
                                     .collect();
                                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Nesting worker thread panicked.".into()))).collect()
                             })
                         } else {
-                            groups.into_iter().map(|(gt, gp)| run_group(gt, gp, &progress_done, true)).collect()
+                            groups.into_iter().map(|(gt, gm, gp)| run_group(gt, gm, gp, &progress_done, true)).collect()
                         };
 
                         let mut all_sheets: Vec<SheetResult> = Vec::new();
                         let mut all_dims: Vec<(f64, f64)> = Vec::new();
                         let mut all_thicknesses: Vec<f64> = Vec::new();
+                        let mut all_materials: Vec<String> = Vec::new();
                         let mut total_sheet_area = 0.0_f64;
                         let mut all_unplaced: Vec<String> = Vec::new();
                         let mut all_unplaced_reasons = Vec::new();
@@ -1339,7 +2068,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     let _ = tx.send(Err(e));
                                     return;
                                 }
-                                Ok((g_sheets, g_dims, g_t, g_unplaced, g_reasons)) => {
+                                Ok((g_sheets, g_dims, g_t, g_m, g_unplaced, g_reasons)) => {
                                     let base_idx = all_sheets.len();
                                     for (mut s, d) in g_sheets.into_iter().zip(g_dims.into_iter()) {
                                         s.index = base_idx + s.index;
@@ -1348,6 +2077,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         all_sheets.push(s);
                                     }
                                     all_thicknesses.extend(g_t);
+                                    all_materials.extend(g_m);
                                     all_unplaced.extend(g_unplaced);
                                     all_unplaced_reasons.extend(g_reasons);
                                 }
@@ -1358,7 +2088,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         let total_utilization_pct = if total_sheet_area > 0.0 { (total_used / total_sheet_area) * 100.0 } else { 0.0 };
                         let final_res =
                             NestResult { sheets: all_sheets, unplaced: all_unplaced, unplaced_reasons: all_unplaced_reasons, total_utilization_pct };
-                        let _ = tx.send(Ok((final_res, all_dims, all_thicknesses)));
+                        let _ = tx.send(Ok((final_res, all_dims, all_thicknesses, all_materials)));
                     });
                     panel.error = None;
                     panel.status = None;
@@ -1480,7 +2210,7 @@ fn collect_parts(app: &SolveApp, panel: &NestingPanel, rotations: Option<&[f64]>
     let mut parts = Vec::new();
     let state = app.session.model.state();
     for sk in &state.surface_sheets {
-        if panel.removed_bodies.contains(&sk.body) {
+        if panel.removed_bodies.contains(&sk.body) || panel.disabled_bodies.contains(&sk.body) {
             continue;
         }
         let qty = panel.body_quantities.get(&sk.body).copied().unwrap_or(1).saturating_mul(mult);
