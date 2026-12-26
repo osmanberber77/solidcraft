@@ -353,6 +353,7 @@ mod limit_warnings;
 mod machinability;
 mod markups;
 mod nest;
+mod nest_1d;
 pub use markups::marked_body;
 pub mod mass_properties;
 mod material_properties;
@@ -1052,6 +1053,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(nest::COMMANDS.iter());
+    v.extend(nest_1d::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
