@@ -1096,6 +1096,29 @@ pub struct DimensionResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Parameters for `drawing.dimension.tidy`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct TidyParams {
+    /// The view whose linear/length dimensions should be restacked neatly.
+    pub view: super::drawing_view::ViewIdParam,
+    /// Spacing between stacked parallel dimension lines, in paper mm (default 7.0, 2..=50).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub step_mm: Option<f64>,
+}
+
+/// Reply for `drawing.dimension.tidy`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TidyResult {
+    pub view: String,
+    /// Ids of the dimensions whose offsets or text placement changed.
+    pub tidied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "drawing_dimension_tests.rs"]
 mod tests;

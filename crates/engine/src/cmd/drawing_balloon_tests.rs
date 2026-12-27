@@ -1297,3 +1297,21 @@ fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
     run(&mut s, "edit.undo", json!({}));
     assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
 }
+
+#[test]
+fn auto_balloon_places_one_balloon_per_unballooned_occurrence_and_is_undoable() {
+    let (mut s, view, [_, _occurrence]) = placed();
+    let first = run(&mut s, AUTO, json!({"view": ids::encode(view), "offset_mm": 15.0}));
+    let added = first["added"].as_array().expect("added list");
+    assert_eq!(added.len(), 1, "{first}");
+    assert_eq!(s.drawing("test").unwrap().balloons.len(), 1);
+
+    // Calling it again skips the already ballooned occurrence.
+    let second = run(&mut s, AUTO, json!({"view": ids::encode(view), "offset_mm": 15.0}));
+    assert_eq!(second["added"].as_array().expect("added list").len(), 0, "{second}");
+    assert!(second["skipped"].as_u64().unwrap() >= 1, "{second}");
+
+    // Undo removes the auto-placed balloon cleanly.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().balloons.len(), 0);
+}

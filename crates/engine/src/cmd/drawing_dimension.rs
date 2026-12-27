@@ -48,7 +48,8 @@ use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, ArmParam, ArrowResult, AttachParams, AttachPickParam, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult,
     DimensionSet, EdgeParam, EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam,
-    RepairParams, SilhouetteParam, SlotParam, SnapResult, SnapsParams, SnapsResult, SpacingParams, SpacingResult, ToleranceParam,
+    RepairParams, SilhouetteParam, SlotParam, SnapResult, SnapsParams, SnapsResult, SpacingParams, SpacingResult, TidyParams, TidyResult,
+    ToleranceParam,
 };
 use crate::schema::sketch_dimension::RoleParam;
 use crate::schema::{TypedContract, output_schema_for};
@@ -68,6 +69,8 @@ const SPACING: &str = "drawing.dimension_spacing.set";
 const SPACING_CONTRACT: TypedContract<SpacingParams> = TypedContract::new();
 const SNAPS: &str = "drawing.dimension.snaps";
 const SNAPS_CONTRACT: TypedContract<SnapsParams> = TypedContract::new();
+const TIDY: &str = "drawing.dimension.tidy";
+const TIDY_CONTRACT: TypedContract<TidyParams> = TypedContract::new();
 
 /// How far beside a line's middle, on paper, [`side_by_default`] looks for material.
 const LOOK_PAST_MM: f64 = 0.5;
@@ -168,6 +171,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              own (false: the default, saved as nothing), changed: [fields]}. A dimension already placed keeps its offset. With no \
              offset it changes nothing and answers the spacing. One undo step if changed.",
         ),
+    CommandSpec::new(TIDY, "Tidy", crate::checked!("drawing.dimension.tidy", tidy)).begins_edit()
+        .at("DRAWING ANNOTATE", "ARRANGE")
+        .icon("drawing_dimension_tidy")
+        .in_drawing()
+        .doc_only()
+        .contract(&TIDY_CONTRACT)
+        .output(output_schema_for::<TidyResult>)
+        .params("view: a saved view's id or unambiguous name; step_mm?: spacing between stacked parallel dimensions in paper mm (default 7, range 2..=50) → {view, tidied: [dimension ids]}. Restacks parallel linear/length/faces dimensions neatly at uniform spacing in one undo step."),
     CommandSpec::new(INSPECT, "Inspect Drawing Dimension", crate::checked!("drawing.dimension.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -2243,3 +2254,62 @@ fn candidate(c: Candidate) -> CandidateResult {
 #[cfg(test)]
 #[path = "drawing_dimension_tests.rs"]
 mod tests;
+
+fn tidy_group_key(dim: &Dimension) -> Option<(u8, bool)> {
+    let dir = match &dim.kind {
+        DimensionKind::Linear { direction, .. }
+        | DimensionKind::Length { direction, .. }
+        | DimensionKind::Faces { direction, .. } => *direction,
+        _ => return None,
+    };
+    let bucket = match dir {
+        LinearDirection::Horizontal => 0,
+        LinearDirection::Vertical => 1,
+        LinearDirection::Aligned => 2,
+        LinearDirection::Along(_) => 3,
+    };
+    Some((bucket, dim.offset_mm >= 0.0))
+}
+
+fn tidy(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: TidyParams = crate::schema::read(TIDY, p)?;
+    let step = request.step_mm.unwrap_or(7.0);
+    if !step.is_finite() || !(2.0..=50.0).contains(&step) {
+        return Err(bad(TIDY, "step_mm must be between 2 and 50"));
+    }
+    let view = request.view.resolve(s, TIDY)?;
+    let record = s.drawing(TIDY)?;
+    record.view(view).ok_or_else(|| bad(TIDY, format!("the drawing has no view {}", ids::encode(view))))?;
+    let base_offset = record.dimension_spacing().offset_mm.max(step);
+
+    let mut groups: BTreeMap<(u8, bool), Vec<(u64, f64)>> = BTreeMap::new();
+    for dim in record.dimensions.iter() {
+        if dim.view == view
+            && let Some(key) = tidy_group_key(dim)
+        {
+            groups.entry(key).or_default().push((dim.id, dim.offset_mm.abs()));
+        }
+    }
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    let tidied = s.edit_drawing(TIDY, |d| {
+        let mut changed = Vec::new();
+        for ((_, positive), members) in groups {
+            let sign = if positive { 1.0 } else { -1.0 };
+            for (rank, (id, _)) in members.into_iter().enumerate() {
+                let target = sign * (base_offset + (rank as f64) * step);
+                if let Some(dim) = d.dimensions.iter().position(|dim| dim.id == id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut)
+                    && ((dim.offset_mm - target).abs() > 1e-6 || dim.text != TextPlace::Centred)
+                {
+                    dim.offset_mm = target;
+                    dim.text = TextPlace::Centred;
+                    changed.push(ids::encode(id));
+                }
+            }
+        }
+        Ok(changed)
+    })?;
+    serde_json::to_value(TidyResult { view: ids::encode(view), tidied, param_warnings: Vec::new() }).map_err(EngineError::from)
+}

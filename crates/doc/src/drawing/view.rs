@@ -748,7 +748,17 @@ impl View {
     /// Its own break map at the resolved scale. Children keep their independent projections.
     pub fn break_map(&self, scale: Scale) -> Result<Option<BreakMap>> {
         let Some(breaks) = &self.breaks else { return Ok(None) };
-        require(matches!(self.kind, ViewKind::Base { .. }), || "not supported yet: breaks on a view other than a base view".into())?;
+        require(
+            matches!(
+                self.kind,
+                ViewKind::Base { .. }
+                    | ViewKind::Projected { .. }
+                    | ViewKind::Section { .. }
+                    | ViewKind::Auxiliary { .. }
+                    | ViewKind::Looking { .. }
+            ),
+            || "not supported yet: breaks on this kind of view".into(),
+        )?;
         require(self.rotation == 0.0, || "not supported yet: breaks on a turned view".into())?;
         breaks.map(scale).map(Some)
     }

@@ -23,13 +23,15 @@ use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::params::bad;
 use crate::schema::drawing_balloon::{
-    AddParams, AtEdge, BalloonResult, DeleteParams, DeleteResult, EditParams, EditResult, InspectParams, RepairParams,
+    AddParams, AtEdge, AutoParams, AutoResult, BalloonResult, DeleteParams, DeleteResult, EditParams, EditResult, InspectParams, RepairParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const ADD: &str = "drawing.balloon.add";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
+const AUTO: &str = "drawing.balloon.auto";
+const AUTO_CONTRACT: TypedContract<AutoParams> = TypedContract::new();
 const DELETE: &str = "drawing.balloon.delete";
 const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const EDIT: &str = "drawing.balloon.edit";
@@ -99,6 +101,18 @@ pub static COMMANDS: &[CommandSpec] = &[
              row_status: ok, no_list, reference, no_row, not_found or unread (its list's design can't be read), warnings?: such as its view edited since to leave its part out}. A lost row never removes it. Read-only; no model is \
              evaluated.",
         ),
+    CommandSpec::new(AUTO, "Auto Balloon", crate::checked!("drawing.balloon.auto", auto_balloon)).begins_edit()
+        .at("DRAWING PARTS", "ASSEMBLY")
+        .icon("drawing_auto_balloon")
+        .in_drawing()
+        .doc_only()
+        .contract(&AUTO_CONTRACT)
+        .output(output_schema_for::<AutoResult>)
+        .params(
+            "view: a saved view's id or unambiguous name; offset_mm?: paper mm outside the view boundary (default 12, range 2..=100); \
+             parts_list?: optional table id → {view, added: [balloon ids], skipped: count}. Places one balloon per unballooned placed \
+             component occurrence drawn in the view, distributed around its perimeter. One undo step.",
+        ),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -116,6 +130,75 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+fn auto_balloon(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: AutoParams = crate::schema::read(AUTO, p)?;
+    let offset = request.offset_mm.unwrap_or(12.0);
+    if !offset.is_finite() || !(2.0..=100.0).contains(&offset) {
+        return Err(bad(AUTO, "offset_mm must be between 2 and 100"));
+    }
+    let record = s.drawing(AUTO)?.clone();
+    let view = request.view.resolve(s, AUTO)?;
+    record.view(view).ok_or_else(|| bad(AUTO, format!("the drawing has no view {}", ids::encode(view))))?;
+    let on = crate::drawing_view::on_sheet(s, &record, view, AUTO)?;
+    let resolved = record.resolve_view(view).map_err(|e| bad(AUTO, e.to_string()))?;
+    let scale = resolved.scale.value.factor();
+    let half_w = (on.extents.model.max.x - on.extents.model.min.x).max(10.0) * scale * 0.5 + offset;
+    let half_h = (on.extents.model.max.y - on.extents.model.min.y).max(10.0) * scale * 0.5 + offset;
+
+    let mut existing: std::collections::HashSet<Vec<u64>> = std::collections::HashSet::new();
+    for b in record.balloons.iter() {
+        if b.view == view {
+            existing.insert(b.occurrence().to_vec());
+        }
+    }
+
+    let shown_set = crate::drawing_view::shown(s).map_err(|e| bad(AUTO, e.to_string()))?;
+    let mut to_add: Vec<ModelEdge> = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen: std::collections::HashSet<Vec<u64>> = std::collections::HashSet::new();
+    for shown in &shown_set.bodies {
+        if shown.reference || shown.path.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        if existing.contains(&shown.path) || !seen.insert(shown.path.clone()) {
+            skipped += 1;
+            continue;
+        }
+        let pick = EdgePick::Index { body: shown.body.clone(), index: 0 };
+        match s.doc.edge_reference(&s.model, &pick, &shown.path) {
+            Ok(edge) => {
+                if check_drawn(s, &record, view, [Reference::Edge(&edge)], AUTO).is_ok() {
+                    to_add.push(edge);
+                } else {
+                    skipped += 1;
+                }
+            }
+            Err(_) => skipped += 1,
+        }
+    }
+
+    let mut added_ids = Vec::with_capacity(to_add.len());
+    if !to_add.is_empty() {
+        let count = to_add.len();
+        let parts_list = request.parts_list.map(|list| list.0);
+        let mut balloons = Vec::with_capacity(count);
+        for (idx, edge) in to_add.into_iter().enumerate() {
+            let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
+            let angle = std::f64::consts::FRAC_PI_4 + (idx as f64) * std::f64::consts::TAU / (count as f64);
+            let at = [half_w * angle.cos(), half_h * angle.sin()];
+            added_ids.push(ids::encode(id));
+            balloons.push(Arc::new(Balloon { id, view, edge, at, parts_list, along: None, tip: None }));
+        }
+        s.edit_drawing(AUTO, |d| {
+            d.balloons.add(balloons);
+            Ok(())
+        })?;
+    }
+    let reply = AutoResult { view: ids::encode(view), added: added_ids, skipped, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Where on `edge` a leader picked by `pick` ends, as `at_edge` asks (#22195): none for its middle,

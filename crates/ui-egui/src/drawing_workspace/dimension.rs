@@ -37,8 +37,13 @@ use solidcraft_engine::{
 };
 use solidcraft_theme::Tokens;
 
+use super::centre_pick::{self, CentreHit};
 use super::close_panel;
-use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline, with_traced};
+use super::edge_pick::{
+    Of, Picked, RELAYOUT_PX, SNAP_RADIUS_PX, Shape, at_scale, hovered_with_flat, line_intersection_2d, paint_pick, paint_virtual_sharp,
+    pick_with_flat, with_outline, with_traced,
+};
+use super::snap_index::{self, SnapPoint};
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
@@ -52,12 +57,58 @@ const PREVIEW_TOLERANCE_MM: f64 = 0.01;
 /// Two lines whose directions' cross product is under this are parallel.
 const PARALLEL: f64 = 1e-6;
 
+/// A theoretical corner (virtual sharp) formed by intersecting two non-parallel straight edges.
+#[derive(Clone, Debug)]
+struct VirtualSharp {
+    a: Picked,
+    b: Picked,
+    /// Intersection point in sheet paper millimetres.
+    at: Vec2,
+}
+
+/// Optional override for the measurement direction of a linear point-to-point dimension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DimDirection {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+    Aligned,
+}
+
+const DIM_DIRECTIONS: [DimDirection; 4] = [DimDirection::Auto, DimDirection::Horizontal, DimDirection::Vertical, DimDirection::Aligned];
+
+/// Whether a single picked circle or arc is shown as a diameter (`Ø`) or radius (`R`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RadialMode {
+    #[default]
+    Auto,
+    Diameter,
+    Radius,
+}
+
+const RADIAL_MODES: [RadialMode; 3] = [RadialMode::Auto, RadialMode::Diameter, RadialMode::Radius];
+
 /// The tool's picks and its preview, on one sheet as of one revision of the design.
 pub(super) struct Draft {
     sheet: u64,
     revision: u64,
     view: u64,
     picks: Vec<Picked>,
+    /// Direct 3D-to-paper point snaps (`Endpoint`, `Midpoint`, `Center`, `Quadrant`).
+    snap_picks: Vec<SnapPoint>,
+    /// Virtual Sharp (theoretical intersection) corner picks.
+    virtual_snaps: Vec<VirtualSharp>,
+    /// Red pitch circles (`centre_circles`) or centre lines (`centre_lines` / `centre_marks`).
+    centre_picks: Vec<CentreHit>,
+    /// True while picking two straight edges to define a virtual sharp corner.
+    virtual_mode: bool,
+    /// The first straight edge picked while defining a virtual sharp corner.
+    virtual_first: Option<Picked>,
+    /// Optional direction override (`Auto` follows pointer via `linear_axis`).
+    direction: DimDirection,
+    /// Optional Diameter (`Ø`) / Radius (`R`) override for a lone picked circle or arc.
+    radial_mode: RadialMode,
     /// A straight edge picked alone makes the body's overall width or height, rounded corners
     /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
     overall: bool,
@@ -119,6 +170,13 @@ impl Draft {
         matches!(self.picks.as_slice(), [one] if model(one) && matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
+    /// Whether the picks are one circle or arc, where the user can choose Diameter (`Ø`) or Radius (`R`).
+    fn offers_radial_mode(&self) -> bool {
+        !self.has_any_snap()
+            && (matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Round(_)))
+                || matches!(self.centre_picks.as_slice(), [CentreHit::PitchCircle { .. }]))
+    }
+
     /// Whether the picks are a circle or an arc with a centre and a straight edge or another such,
     /// which is what the choice between its centre and its sides is offered for. Not on a section
     /// view or a detail of one, where the command takes no outermost point.
@@ -145,11 +203,22 @@ impl Draft {
         self.preview = None;
     }
 
+    fn corner_count(&self) -> usize {
+        self.picks.len() + self.snap_picks.len() + self.virtual_snaps.len() + self.centre_picks.len()
+    }
+
+    fn has_any_snap(&self) -> bool {
+        !self.snap_picks.is_empty() || !self.virtual_snaps.is_empty()
+    }
+
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
     /// has no size alone: past its ends it waits for a second line to measure to (#27328). Beside
-    /// it, where it shows its own length (#23177), a preview shows instead.
+    /// it, where it shows its own length (#23177), a preview shows instead. Also true when a single
+    /// point snap (Endpoint, Midpoint, Center, Quadrant or Virtual Sharp) has been picked, which
+    /// always needs a second point or edge to measure to.
     fn waits_for_second(&self) -> bool {
-        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+        (self.corner_count() == 1 && self.has_any_snap())
+            || (!self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder()))
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -540,18 +609,29 @@ fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
 }
 
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
+    let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.corner_count() > 0);
     let refused = refusal(app).map(str::to_owned);
     let waits = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second);
+    let mut virtual_mode = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.virtual_mode);
+    let virtual_has_first = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.virtual_first.is_some());
     let key = match (picked, &refused) {
         (true, Some(_)) => "ui.drawing_dimension_tool.refused",
         (true, None) if waits => "ui.drawing_dimension_tool.second",
         (true, None) => "ui.drawing_dimension_tool.place",
         (false, _) => "ui.drawing_dimension_tool.pick",
     };
-    let text = match &refused {
-        Some(reason) => solidcraft_ui_text::format(key, &[("reason", reason)]),
-        None => solidcraft_ui_text::tr_by_id(key).to_owned(),
+    let text = if virtual_mode {
+        solidcraft_ui_text::tr_by_id(if virtual_has_first {
+            "ui.drawing_dimension_tool.virtual_sharp_second"
+        } else {
+            "ui.drawing_dimension_tool.virtual_sharp_first"
+        })
+        .to_owned()
+    } else {
+        match &refused {
+            Some(reason) => solidcraft_ui_text::format(key, &[("reason", reason)]),
+            None => solidcraft_ui_text::tr_by_id(key).to_owned(),
+        }
     };
     // The option is for a lone straight edge: what it picks stays the edge's own length without it.
     let straight = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::offers_overall);
@@ -559,11 +639,51 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     // So is this one for two picks with a slot's round end among them (#38838).
     let slots = offers_slot_centres(app);
     let mut slot_centres = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.slot_centres);
+    let has_point_dim = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.corner_count() == 2 && draft.has_any_snap());
+    let current_dir = app.drawing_workspace.dimension.as_ref().map(|draft| draft.direction).unwrap_or_default();
+    let has_radial_dim = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::offers_radial_mode);
+    let current_radial = app.drawing_workspace.dimension.as_ref().map(|draft| draft.radial_mode).unwrap_or_default();
     let round_end =
         app.drawing_workspace.dimension.as_ref().filter(|draft| !(slots && slot_centres) && draft.offers_round_end(app)).map(|draft| draft.round_end);
     let close = super::inset(ui, |ui| {
         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
         ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
+        if ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.virtual_sharp"), &mut virtual_mode).changed() {
+            set_virtual_mode(app, virtual_mode);
+        }
+        if has_radial_dim {
+            let radial_labels = [
+                tr!("ui.drawing_dimension_tool.radial_auto"),
+                tr!("ui.drawing_dimension_tool.radial_diameter"),
+                tr!("ui.drawing_dimension_tool.radial_radius"),
+            ];
+            let mut chosen = RADIAL_MODES.iter().position(|one| *one == current_radial).unwrap_or(0);
+            ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.radial_mode"), "drawing:dimension:radial_mode", &mut chosen, &radial_labels);
+            if let Some(&chosen) = RADIAL_MODES.get(chosen)
+                && chosen != current_radial
+                && let Some(draft) = app.drawing_workspace.dimension.as_mut()
+            {
+                draft.radial_mode = chosen;
+                draft.preview = None;
+            }
+        }
+        if has_point_dim {
+            let dir_labels = [
+                tr!("ui.drawing_dimension_tool.dir_auto"),
+                tr!("ui.drawing_dimension_tool.dir_horizontal"),
+                tr!("ui.drawing_dimension_tool.dir_vertical"),
+                tr!("ui.drawing_dimension_tool.dir_aligned"),
+            ];
+            let mut chosen = DIM_DIRECTIONS.iter().position(|one| *one == current_dir).unwrap_or(0);
+            ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.direction"), "drawing:dimension:direction", &mut chosen, &dir_labels);
+            if let Some(&chosen) = DIM_DIRECTIONS.get(chosen)
+                && chosen != current_dir
+                && let Some(draft) = app.drawing_workspace.dimension.as_mut()
+            {
+                draft.direction = chosen;
+                draft.preview = None;
+            }
+        }
         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
             set_overall(app, overall);
         }
@@ -606,12 +726,12 @@ fn reason(error: &solidcraft_engine::EngineError) -> String {
 
 /// Whether the tool has picked something for the dimension it is making.
 pub(crate) fn has_picks(app: &SolveApp) -> bool {
-    app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty())
+    app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.corner_count() > 0)
 }
 
 /// Drops the tool's picks, keeping the tool: the first Esc, as in the sketch. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
-    app.drawing_workspace.dimension.take().is_some_and(|draft| !draft.picks.is_empty())
+    app.drawing_workspace.dimension.take().is_some_and(|draft| draft.corner_count() > 0)
 }
 
 /// The overall size of the body of a lone straight edge, when the draft asks for it: along the edge,
@@ -641,11 +761,264 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
     }
 }
 
+/// Toggles Virtual Sharp corner picking mode on the active Dimension tool draft.
+fn set_virtual_mode(app: &mut SolveApp, on: bool) {
+    let sheet = crate::drawing_sheet_page::active_sheet(app).unwrap_or(0);
+    let revision = app.session.revision;
+    if let Some(draft) = app.drawing_workspace.dimension.as_mut() {
+        draft.virtual_mode = on;
+        if !on {
+            draft.virtual_first = None;
+        }
+    } else if on {
+        app.drawing_workspace.dimension = Some(Draft {
+            sheet,
+            revision,
+            view: 0,
+            picks: Vec::new(),
+            snap_picks: Vec::new(),
+            virtual_snaps: Vec::new(),
+            centre_picks: Vec::new(),
+            virtual_mode: true,
+            virtual_first: None,
+            direction: DimDirection::Auto,
+            radial_mode: RadialMode::Auto,
+            overall: false,
+            slot_centres: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            snap: None,
+        });
+    }
+}
+
+/// Inverts the view's orthogonal paper projection onto the view's reference plane (`u, v` in model
+/// space), so a point on a straight silhouette line (`Of::Outline`) can pair with a direct snap
+/// point in any direction (`horizontal`, `vertical`, `aligned`).
+fn paper_to_world_on_view(app: &SolveApp, view: u64, paper_pos: Vec2) -> Option<Vec3> {
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(view).ok()?;
+    let centre = drawing.view_centre(view).ok()?;
+    let on = solidcraft_engine::drawing_view::on_sheet(&app.session, drawing, view, COMMAND).ok()?;
+    let frame = solidcraft_engine::drawing_view::view_frame(&resolved, &on.extents.model, centre, COMMAND).ok()?;
+    let o = frame.to_paper(resolved.basis.to_world(Vec2::new(0.0, 0.0)));
+    let ux = frame.to_paper(resolved.basis.to_world(Vec2::new(1.0, 0.0))) - o;
+    let uy = frame.to_paper(resolved.basis.to_world(Vec2::new(0.0, 1.0))) - o;
+    let det = ux.x * uy.y - ux.y * uy.x;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let d = paper_pos - o;
+    let u = (d.x * uy.y - d.y * uy.x) / det;
+    let v = (ux.x * d.y - ux.y * d.x) / det;
+    Some(resolved.basis.to_world(Vec2::new(u, v)))
+}
+
+/// Prefers horizontal or vertical measurement based on where the pointer sits relative to `pa` and `pb`
+/// (both in sheet paper mm). Matches Inventor / SolidWorks / Solid Edge / NX auto-dimensioning:
+/// above/below measures horizontally, left/right measures vertically. Users can still pick `Aligned`
+/// explicitly in the panel.
+fn preferred_axis(pa: Vec2, pb: Vec2, at: Vec2) -> &'static str {
+    let dx = (pb.x - pa.x).abs();
+    let dy = (pb.y - pa.y).abs();
+    if dy <= 1e-6 * dx.max(1.0) {
+        return "horizontal";
+    }
+    if dx <= 1e-6 * dy.max(1.0) {
+        return "vertical";
+    }
+    let (min_x, max_x) = (pa.x.min(pb.x), pa.x.max(pb.x));
+    let (min_y, max_y) = (pa.y.min(pb.y), pa.y.max(pb.y));
+    let outside_x = at.x < min_x || at.x > max_x;
+    let outside_y = at.y < min_y || at.y > max_y;
+    match (outside_x, outside_y) {
+        (false, true) => "horizontal",
+        (true, false) => "vertical",
+        (true, true) => {
+            let over_x = if at.x < min_x { min_x - at.x } else { at.x - max_x };
+            let over_y = if at.y < min_y { min_y - at.y } else { at.y - max_y };
+            if over_y >= over_x { "horizontal" } else { "vertical" }
+        }
+        (false, false) => {
+            let mid_x = (min_x + max_x) * 0.5;
+            let mid_y = (min_y + max_y) * 0.5;
+            if (at.y - mid_y).abs() >= (at.x - mid_x).abs() { "horizontal" } else { "vertical" }
+        }
+    }
+}
+
+/// Builds a linear dimension when one or both picks are direct snap points or Virtual Sharps.
+fn point_snap_kind(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
+    if !draft.has_any_snap() || draft.corner_count() != 2 {
+        return None;
+    }
+    let mut corners: Vec<(Option<Value>, Vec2, Option<&Picked>)> = Vec::with_capacity(2);
+    for vs in &draft.virtual_snaps {
+        corners.push((Some(json!({"intersection": {"a": {"edge": vs.a.edge()}, "b": {"edge": vs.b.edge()}}})), vs.at, None));
+    }
+    for s in &draft.snap_picks {
+        corners.push((Some(s.corner.clone()), s.at, None));
+    }
+    for picked in &draft.picks {
+        match picked.shape {
+            Shape::Round(c) if matches!(picked.of, Of::Edge(_)) && picked.has_centre(app, Some(draft.view)) => {
+                corners.push((Some(picked.centre()), c, None));
+            }
+            Shape::Straight([a, b]) => {
+                let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                if matches!(picked.of, Of::Edge(_)) {
+                    corners.push((Some(picked.midpoint()), mid, None));
+                } else if let Some(edge) = picked.traced_edge() {
+                    corners.push((Some(edge.midpoint()), mid, None));
+                } else if picked.is_outline() && picked.ends.is_some() {
+                    // Defer resolving the silhouette's `extreme` until the measurement axis is known.
+                    corners.push((None, mid, Some(picked)));
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let [(mut a, pa, pick_a), (mut b, pb, pick_b)] = corners.try_into().ok()?;
+    let dir = match draft.direction {
+        DimDirection::Auto => preferred_axis(pa, pb, at),
+        DimDirection::Horizontal => "horizontal",
+        DimDirection::Vertical => "vertical",
+        DimDirection::Aligned => "aligned",
+    };
+    let resolve_outline = |picked: &Picked, mid: Vec2, other: Vec2| -> Option<Value> {
+        let [rim_a, rim_b] = picked.ends?;
+        let side_dir = match dir {
+            "vertical" => Vec2::new(0.0, 1.0),
+            "horizontal" => Vec2::new(1.0, 0.0),
+            _ => (other - mid).normalized().unwrap_or(Vec2::new(1.0, 0.0)),
+        };
+        let high = (mid - other).dot(side_dir) >= 0.0;
+        let axis = picked.turn.back(side_dir);
+        let side = if high { "high" } else { "low" };
+        for rim in [rim_a, rim_b] {
+            if solidcraft_engine::cmd::drawing_picked_extreme(&app.session, draft.view, &picked.body, rim, &picked.path, axis, high).is_some() {
+                return Some(json!({"extreme": {"body": picked.body, "index": rim}, "side": side, "path": picked.path}));
+            }
+        }
+        let p3 = paper_to_world_on_view(app, draft.view, mid)?;
+        Some(json!({"point": [p3.x, p3.y, p3.z], "path": picked.path}))
+    };
+    if a.is_none()
+        && let Some(picked) = pick_a
+    {
+        a = resolve_outline(picked, pa, pb);
+    }
+    if b.is_none()
+        && let Some(picked) = pick_b
+    {
+        b = resolve_outline(picked, pb, pa);
+    }
+    Some(json!({"linear": {"a": a?, "b": b?, "direction": dir}}))
+}
+
+/// Matches a picked cylinder outline (one or both silhouettes) or circle against the model's cosmetic
+/// threads (`state.threads`) so threaded shafts and tapped holes automatically preview and place
+/// their thread designation (e.g. `M12x1.75`) instead of a plain diameter.
+fn thread_callout_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<String> {
+    if draft.has_any_snap() || draft.picks.is_empty() || draft.picks.len() > 2 {
+        return None;
+    }
+    let state = app.session.model.state();
+    let drawing = app.session.drawing(COMMAND).ok()?;
+    let resolved = drawing.resolve_view(draft.view).ok()?;
+    let centre = drawing.view_centre(draft.view).ok()?;
+    let on = solidcraft_engine::drawing_view::on_sheet(&app.session, drawing, draft.view, COMMAND).ok()?;
+    let frame = solidcraft_engine::drawing_view::view_frame(&resolved, &on.extents.model, centre, COMMAND).ok()?;
+    let view_normal = resolved.basis.normal();
+    let scale = resolved.scale.value.factor();
+    let tol_mm = 1.5;
+    for picked in &draft.picks {
+        let threads: Vec<_> = state.threads.iter().filter(|t| t.body == picked.body && !t.designation.trim().is_empty()).collect();
+        if threads.is_empty() {
+            continue;
+        }
+        match picked.shape {
+            Shape::Straight([a, b])
+                if picked.is_outline() && !matches!(picked.round, Some(RoundFace::Cone | RoundFace::Sphere | RoundFace::Torus)) =>
+            {
+                let mid = Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                for info in threads {
+                    let Some(axis) = info.axis.vec().normalized() else { continue };
+                    if axis.dot(view_normal).abs() > 0.1 {
+                        continue;
+                    }
+                    let p_start = frame.to_paper(info.axis_point + axis * info.start);
+                    let p_end = frame.to_paper(info.axis_point + axis * info.end);
+                    let seg = p_end - p_start;
+                    let seg_len = seg.len();
+                    if seg_len < 1e-4 {
+                        continue;
+                    }
+                    let u = seg * (1.0 / seg_len);
+                    let (ta, tb) = ((a - p_start).dot(u), (b - p_start).dot(u));
+                    let (seg_lo, seg_hi) = (ta.min(tb), ta.max(tb));
+                    let (thr_lo, thr_hi) = (0.0_f64.min(seg_len), 0.0_f64.max(seg_len));
+                    let overlap = seg_hi.min(thr_hi) - seg_lo.max(thr_lo);
+                    if overlap < 1.0 {
+                        continue;
+                    }
+                    // Only label the threaded portion of a shared cylinder face as `M12`:
+                    // when the pointer sits on the unthreaded shaft portion, keep `Ø12.00`.
+                    let along_at = (at - p_start).dot(u);
+                    let in_thread = along_at >= thr_lo - tol_mm && along_at <= thr_hi + tol_mm;
+                    let past_thread_end = (along_at > seg_hi && (seg_hi - thr_hi).abs() <= tol_mm + 2.0)
+                        || (along_at < seg_lo && (seg_lo - thr_lo).abs() <= tol_mm + 2.0);
+                    if !in_thread && !past_thread_end {
+                        continue;
+                    }
+                    let rel = mid - p_start;
+                    let perp_dist = (rel.x * u.y - rel.y * u.x).abs();
+                    let r_crest = info.radius * scale;
+                    let r_major = info.major_diameter * 0.5 * scale;
+                    if (perp_dist - r_crest).abs() <= tol_mm || (perp_dist - r_major).abs() <= tol_mm {
+                        return Some(info.designation.trim().to_owned());
+                    }
+                }
+            }
+            Shape::Round(c) => {
+                for info in threads {
+                    let Some(axis) = info.axis.vec().normalized() else { continue };
+                    if axis.cross(view_normal).len() > 0.1 {
+                        continue;
+                    }
+                    let tc = frame.to_paper(info.axis_point);
+                    if tc.dist(c) <= tol_mm {
+                        return Some(info.designation.trim().to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind =
+    if draft.has_any_snap() {
+        return (draft.corner_count() == 2).then(|| point_snap_kind(app, draft, at)).flatten().map(|kind| {
+            let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
+            params["line_through_mm"] = json!([at.x, at.y]);
+            params
+        });
+    }
+    let mut kind =
         overall_kind(draft).or_else(|| slot_centre_kind(app, draft, at)).or_else(|| made_kind(app, draft.view, &draft.picks, at, draft.round_end))?;
+    if draft.radial_mode != RadialMode::Auto {
+        let want_diameter = draft.radial_mode == RadialMode::Diameter;
+        let key = if kind.get("radial").is_some() { "radial" } else { "flat_radial" };
+        if let Some(obj) = kind.get_mut(key).and_then(Value::as_object_mut) {
+            obj.insert("diameter".into(), json!(want_diameter));
+        }
+    }
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
@@ -655,6 +1028,12 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
     };
     let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
     params[drag] = json!([at.x, at.y]);
+    if (kind.get("cylinder").is_some() || kind.get("radial").is_some())
+        && draft.radial_mode != RadialMode::Radius
+        && let Some(designation) = thread_callout_for(app, draft, at)
+    {
+        params["override_text"] = json!(designation);
+    }
     Some(params)
 }
 
@@ -745,100 +1124,305 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     {
         app.set_status(tr!("ui.drawing_dimension_tool.overall_hint"), false);
     }
-    if clicked {
-        let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
-        let hit = if more {
-            match pick_with_flat(app, sheet, point, band, true) {
-                Ok(hit) => hit,
-                Err(error) => {
-                    app.set_status(error, true);
-                    None
+    let snap_radius_mm = SNAP_RADIUS_PX / at_scale(at).max(1e-6);
+    if clicked && draft.as_ref().is_some_and(|d| d.virtual_mode) {
+        if let Some(d) = draft.as_mut()
+            && d.corner_count() < 2
+            && let Ok(Some((view, picked))) = pick_with_flat(app, sheet, point, band, true)
+            && let Shape::Straight(seg_b) = picked.shape
+        {
+            let picked = with_traced(app, view, with_outline(app, view, picked), point);
+            let picked = if matches!(picked.of, Of::Edge(_)) { Some(picked) } else { picked.traced_edge() };
+            if let Some(picked) = picked {
+                if d.corner_count() == 0 && d.virtual_first.is_none() {
+                    d.view = view;
+                    d.virtual_first = Some(picked);
+                } else if view == d.view {
+                    if let Some(first) = d.virtual_first.take() {
+                        if let Shape::Straight(seg_a) = first.shape
+                            && let Some(pos) = line_intersection_2d(seg_a, seg_b)
+                        {
+                            d.virtual_snaps.push(VirtualSharp { a: first, b: picked, at: pos });
+                            d.virtual_mode = false;
+                            d.preview = None;
+                        } else {
+                            d.virtual_first = Some(first);
+                            app.set_status(tr!("ui.drawing_dimension_tool.virtual_sharp_parallel"), true);
+                        }
+                    } else {
+                        d.virtual_first = Some(picked);
+                    }
+                }
+            }
+        }
+    } else if clicked {
+        let more = draft.as_ref().is_none_or(|d| d.corner_count() < 2);
+        let only_view = draft.as_ref().filter(|d| d.corner_count() > 0).map(|d| d.view);
+        let direct_snap = more.then(|| snap_index::nearest(app, sheet, point, snap_radius_mm, only_view)).flatten();
+        if let Some(snap) = direct_snap {
+            match &mut draft {
+                None => {
+                    draft = Some(Draft {
+                        sheet,
+                        revision,
+                        view: snap.view,
+                        picks: Vec::new(),
+                        snap_picks: vec![snap],
+                        virtual_snaps: Vec::new(),
+                        centre_picks: Vec::new(),
+                        virtual_mode: false,
+                        virtual_first: None,
+                        direction: DimDirection::Auto,
+                        radial_mode: RadialMode::Auto,
+                        overall: false,
+                        slot_centres: false,
+                        round_end: RoundEnd::Centre,
+                        preview: None,
+                        snap: None,
+                    });
+                }
+                Some(d) if d.corner_count() == 0 || d.view == snap.view => {
+                    let duplicate = d.snap_picks.iter().any(|s| s.kind == snap.kind && s.at.dist(snap.at) < 0.05);
+                    if !duplicate {
+                        if d.corner_count() == 0 {
+                            d.view = snap.view;
+                        }
+                        d.snap_picks.push(snap);
+                        d.preview = None;
+                    } else {
+                        let to = d.snapped(app, at, point, free);
+                        if place(app, d, to) {
+                            draft = None;
+                        }
+                    }
+                }
+                Some(d) => {
+                    let to = d.snapped(app, at, point, free);
+                    if place(app, d, to) {
+                        draft = None;
+                    }
                 }
             }
         } else {
-            None
-        };
-        // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
-        // picked as round when the engine measures its radius all the same ([`measured_round`]);
-        // otherwise the tool says it can't be dimensioned rather than pick it.
-        let hit = match hit {
-            Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
-                Some(shape) => Some((view, Picked { shape, ..picked })),
-                None => {
-                    app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
-                    None
+            let hit = if more {
+                match pick_with_flat(app, sheet, point, band, true) {
+                    Ok(hit) => hit,
+                    Err(error) => {
+                        app.set_status(error, true);
+                        None
+                    }
                 }
-            },
-            hit => hit,
-        };
-        let hit = hit.map(|(view, picked)| (view, with_traced(app, view, with_outline(app, view, picked), point)));
-        // A first pick's outline that the engine won't measure alone is the edge it traces.
-        let hit = hit.map(|(view, picked)| match refused_alone(app, view, &picked) {
-            Some(edge) if draft.is_none() => (view, edge),
-            _ => (view, picked),
-        });
-        // An outline of a face on a surface the tool reads no size off (a torus) has none of its own
-        // and pairs with no second line: the click ends there, the picks stay, nothing is placed, and
-        // the status bar says why.
-        let no_size = hit.as_ref().is_some_and(|(_, picked)| picked.is_outline() && picked.round == Some(RoundFace::Other));
-        if no_size {
-            app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
-        }
-        match (&mut draft, hit) {
-            _ if no_size => {}
-            // A first pick, or another edge of the same view as the first.
-            (None, Some((view, picked))) => {
-                let round_end = RoundEnd::Centre;
-                draft = Some(Draft {
-                    sheet,
-                    revision,
-                    view,
-                    picks: vec![picked],
-                    overall: false,
-                    slot_centres: false,
-                    round_end,
-                    preview: None,
-                    snap: None,
-                })
+            } else {
+                None
+            };
+            let hit = match hit {
+                Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
+                    Some(shape) => Some((view, Picked { shape, ..picked })),
+                    None => {
+                        app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
+                        None
+                    }
+                },
+                hit => hit,
+            };
+            let hit = hit.map(|(view, picked)| (view, with_traced(app, view, with_outline(app, view, picked), point)));
+            let hit = hit.map(|(view, picked)| match refused_alone(app, view, &picked) {
+                Some(edge) if draft.is_none() => (view, edge),
+                _ => (view, picked),
+            });
+            let no_size = hit.as_ref().is_some_and(|(_, picked)| picked.is_outline() && picked.round == Some(RoundFace::Other));
+            if no_size {
+                app.set_status(tr!("ui.drawing_dimension_tool.outline_no_size"), true);
             }
-            (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
-                // A second pick that makes no dimension with the first is refused with a reason,
-                // rather than taken and then a place on the sheet asked for in vain (#20181).
-                let mut picks = d.picks.clone();
-                picks.push(picked);
-                if let Some(picks) = dimensionable(app, d.view, &picks, point) {
-                    d.picks = picks;
-                    d.preview = None;
-                } else {
-                    app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true);
+            match (&mut draft, hit) {
+                _ if no_size => {}
+                (None, Some((view, picked))) => {
+                    draft = Some(Draft {
+                        sheet,
+                        revision,
+                        view,
+                        picks: vec![picked],
+                        snap_picks: Vec::new(),
+                        virtual_snaps: Vec::new(),
+                        centre_picks: Vec::new(),
+                        virtual_mode: false,
+                        virtual_first: None,
+                        direction: DimDirection::Auto,
+                        radial_mode: RadialMode::Auto,
+                        overall: false,
+                        slot_centres: false,
+                        round_end: RoundEnd::Centre,
+                        preview: None,
+                        snap: None,
+                    });
+                }
+                (Some(d), Some((view, picked))) if d.corner_count() == 0 || view == d.view => {
+                    if d.corner_count() == 0 {
+                        d.view = view;
+                    }
+                    let duplicate = d.picks.iter().any(|p| p.same(&picked));
+                    if !duplicate {
+                        if let ([CentreHit::Line { .. }], Shape::Straight([ea, eb])) = (d.centre_picks.as_slice(), picked.shape)
+                            && d.picks.is_empty()
+                            && !d.has_any_snap()
+                        {
+                            // Allow measuring angle between a picked centre line and a straight edge.
+                            d.centre_picks.push(CentreHit::Line { view, a: ea, b: eb });
+                            d.preview = None;
+                        } else if d.has_any_snap() {
+                            d.picks.push(picked);
+                            d.preview = None;
+                        } else {
+                            let mut picks = d.picks.clone();
+                            picks.push(picked);
+                            if let Some(resolved) = dimensionable(app, d.view, &picks, point) {
+                                d.picks = resolved;
+                                d.preview = None;
+                            } else {
+                                app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true);
+                            }
+                        }
+                    } else {
+                        let to = d.snapped(app, at, point, free);
+                        if place(app, d, to) {
+                            draft = None;
+                        }
+                    }
+                }
+                (Some(d), _) => {
+                    if let [pc @ CentreHit::PitchCircle { .. }] = d.centre_picks.as_slice() {
+                        let as_diameter = d.radial_mode != RadialMode::Radius;
+                        if centre_pick::place_pitch_circle_note(app, sheet, pc, point, as_diameter) {
+                            draft = None;
+                        }
+                    } else if let [tl @ CentreHit::ThreadLimit { .. }] = d.centre_picks.as_slice() {
+                        if centre_pick::place_thread_length_note(app, sheet, tl, point) {
+                            draft = None;
+                        }
+                    } else if let [a @ CentreHit::Line { .. }, b @ CentreHit::Line { .. }] = d.centre_picks.as_slice() {
+                        if centre_pick::place_angle_note(app, sheet, a, b, point) {
+                            draft = None;
+                        }
+                    } else if let Some(ch) = more.then(|| centre_pick::pick(app, sheet, point, band.max(1.2), Some(d.view))).flatten() {
+                        let dup = d.centre_picks.iter().any(|c| c.same(&ch));
+                        if !dup && d.picks.is_empty() && !d.has_any_snap() {
+                            d.centre_picks.push(ch);
+                            d.preview = None;
+                        } else if let (CentreHit::Line { .. }, [only_edge]) = (&ch, d.picks.as_slice())
+                            && let Shape::Straight([ea, eb]) = only_edge.shape
+                            && !d.has_any_snap()
+                            && d.centre_picks.is_empty()
+                        {
+                            // Promote straight edge + centre line pair to an angular dimension.
+                            d.centre_picks.push(CentreHit::Line { view: d.view, a: ea, b: eb });
+                            d.centre_picks.push(ch);
+                            d.picks.clear();
+                            d.preview = None;
+                        }
+                    } else {
+                        let to = d.snapped(app, at, point, free);
+                        if place(app, d, to) {
+                            draft = None;
+                        }
+                    }
+                }
+                (None, None) => {
+                    if let Some(ch) = centre_pick::pick(app, sheet, point, band.max(1.2), None) {
+                        draft = Some(Draft {
+                            sheet,
+                            revision,
+                            view: ch.view(),
+                            picks: Vec::new(),
+                            snap_picks: Vec::new(),
+                            virtual_snaps: Vec::new(),
+                            centre_picks: vec![ch],
+                            virtual_mode: false,
+                            virtual_first: None,
+                            direction: DimDirection::Auto,
+                            radial_mode: RadialMode::Auto,
+                            overall: false,
+                            slot_centres: false,
+                            round_end: RoundEnd::Centre,
+                            preview: None,
+                            snap: None,
+                        });
+                    }
                 }
             }
-            // Anywhere else: the dimension the picks make goes where the pointer is, or its snap.
-            (Some(d), _) => {
-                let to = d.snapped(app, at, point, free);
-                if place(app, d, to) {
-                    draft = None;
-                }
-            }
-            (None, None) => {}
         }
     }
-    // The edge a click would take is shaded before the click, as the sketch's Dimension tool shades
-    // the curve under the pointer: an edge of the picked view that is not picked yet.
-    let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
-    if let Some((view, edge)) = hovered_with_flat(app, at, sheet, point, band, more)
-        && draft.as_ref().is_none_or(|d| view == d.view && !d.picks.iter().any(|p| p.same(&edge)))
+    let more = draft.as_ref().is_none_or(|d| d.corner_count() < 2);
+    let only_view = draft.as_ref().filter(|d| d.corner_count() > 0 || d.virtual_first.is_some()).map(|d| d.view);
+    let virtual_mode = draft.as_ref().is_some_and(|d| d.virtual_mode);
+    if more
+        && !virtual_mode
+        && let Some(hover_snap) = snap_index::nearest(app, sheet, point, snap_radius_mm, only_view)
     {
-        paint_pick(painter, at, edge.shape, &edge.stroke);
+        let already = draft.as_ref().is_some_and(|d| d.snap_picks.iter().any(|s| s.kind == hover_snap.kind && s.at.dist(hover_snap.at) < 0.05));
+        if !already {
+            snap_index::paint_snap(painter, at, &hover_snap);
+        }
+    } else if let Some((view, edge)) = hovered_with_flat(app, at, sheet, point, band, more)
+        && draft.as_ref().is_none_or(|d| (d.corner_count() == 0 && d.virtual_first.is_none()) || view == d.view)
+    {
+        if let Some(d) = draft.as_ref().filter(|d| d.virtual_mode) {
+            if let Shape::Straight(seg_b) = edge.shape {
+                paint_pick(painter, at, edge.shape, &edge.stroke);
+                if let Some(first) = &d.virtual_first
+                    && let Shape::Straight(seg_a) = first.shape
+                    && let Some(pos) = line_intersection_2d(seg_a, seg_b)
+                {
+                    paint_virtual_sharp(painter, at, pos);
+                }
+            }
+        } else if !draft.as_ref().is_some_and(|d| d.picks.iter().any(|p| p.same(&edge))) {
+            paint_pick(painter, at, edge.shape, &edge.stroke);
+            if more
+                && edge.is_outline()
+                && let Shape::Straight([a, b]) = edge.shape
+                && let Some(snap_pt) = [a, b].into_iter().find(|p| p.dist(point) <= snap_radius_mm)
+            {
+                let center = at.screen(snap_pt);
+                let rect = egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0));
+                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.8, Tokens::get().accent), egui::StrokeKind::Middle);
+            }
+        }
+    } else if more
+        && !virtual_mode
+        && draft.as_ref().is_none_or(|d| !d.has_any_snap() && (d.picks.is_empty() || matches!(d.picks.as_slice(), [only] if matches!(only.shape, Shape::Straight(_)))))
+        && let Some(ch) = centre_pick::pick(app, sheet, point, band.max(1.2), only_view)
+        && !draft.as_ref().is_some_and(|d| d.centre_picks.iter().any(|c| c.same(&ch)))
+        && (draft.as_ref().is_none_or(|d| d.picks.is_empty()) || matches!(ch, CentreHit::Line { .. }))
+    {
+        ch.paint(painter, at);
     }
     if let Some(d) = &mut draft {
         let to = d.snapped(app, at, point, free);
-        let stale = d.preview.as_ref().is_none_or(|p| p.at.dist(to) * at_scale(at) > RELAYOUT_PX);
+        let stale = d.centre_picks.is_empty() && d.corner_count() > 0 && d.preview.as_ref().is_none_or(|p| p.at.dist(to) * at_scale(at) > RELAYOUT_PX);
         if stale {
             d.preview = preview(app, d, to);
         }
+        if let Some(first) = &d.virtual_first {
+            paint_pick(painter, at, first.shape, &first.stroke);
+        }
+        for vs in &d.virtual_snaps {
+            paint_virtual_sharp(painter, at, vs.at);
+        }
+        for snap in &d.snap_picks {
+            snap_index::paint_snap(painter, at, snap);
+        }
+        for ch in &d.centre_picks {
+            ch.paint(painter, at);
+        }
         for picked in &d.picks {
             paint_pick(painter, at, picked.shape, &picked.stroke);
+        }
+        if let [pc @ CentreHit::PitchCircle { .. }] = d.centre_picks.as_slice() {
+            centre_pick::paint_pitch_circle_preview(painter, at, pc, point, d.radial_mode != RadialMode::Radius);
+        } else if let [tl @ CentreHit::ThreadLimit { .. }] = d.centre_picks.as_slice() {
+            centre_pick::paint_thread_length_preview(painter, at, tl, point);
+        } else if let [a @ CentreHit::Line { .. }, b @ CentreHit::Line { .. }] = d.centre_picks.as_slice() {
+            centre_pick::paint_angle_preview(painter, at, a, b, point);
         }
         // In the accent colour, as every preview on the sheet is; otherwise just as it will print.
         if let Some(marks) = d.preview.as_ref().and_then(|p| p.marks.as_ref()) {
@@ -847,7 +1431,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 snap.paint(painter, at, crate::drawing_sheet_page::sheet_colours(app).1, Tokens::get().accent);
             }
         }
-        painter.ctx().request_repaint();
+        if stale {
+            painter.ctx().request_repaint();
+        }
     }
     app.drawing_workspace.dimension = draft;
 }
@@ -1288,6 +1874,13 @@ mod tests {
                     revision: app.session.revision,
                     view: id,
                     picks,
+                    snap_picks: Vec::new(),
+                    virtual_snaps: Vec::new(),
+                    centre_picks: Vec::new(),
+                    virtual_mode: false,
+                    virtual_first: None,
+                    direction: DimDirection::Auto,
+                    radial_mode: RadialMode::Auto,
                     overall: false,
                     slot_centres: false,
                     round_end: RoundEnd::Centre,
@@ -1340,6 +1933,12 @@ mod tests {
             revision: 0,
             view: 0,
             picks: vec![left.clone()],
+            snap_picks: Vec::new(),
+            virtual_snaps: Vec::new(),
+            virtual_mode: false,
+            virtual_first: None,
+            direction: DimDirection::Auto,
+            radial_mode: RadialMode::Auto,
             overall: false,
             slot_centres: false,
             round_end: RoundEnd::Centre,
@@ -1396,6 +1995,12 @@ mod tests {
             revision: 0,
             view: 0,
             picks: vec![corner],
+            snap_picks: Vec::new(),
+            virtual_snaps: Vec::new(),
+            virtual_mode: false,
+            virtual_first: None,
+            direction: DimDirection::Auto,
+            radial_mode: RadialMode::Auto,
             overall: false,
             slot_centres: false,
             round_end: RoundEnd::Centre,
@@ -1492,5 +2097,16 @@ mod tests {
         let found = stroke_centre(&cubic);
         assert!(found.is_some_and(|c| c.dist(centre) < 0.01), "one cubic: {found:?}");
         assert_eq!(stroke_centre(&[Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }]), None);
+    }
+
+    #[test]
+    fn line_intersection_finds_virtual_sharp_and_rejects_parallel() {
+        let horizontal = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0)];
+        let slanted = [Vec2::new(25.0, 5.0), Vec2::new(30.0, 15.0)];
+        let hit = line_intersection_2d(horizontal, slanted).expect("non-parallel lines intersect");
+        assert!((hit.x - 22.5).abs() < 1e-9 && hit.y.abs() < 1e-9, "{hit:?}");
+
+        let parallel = [Vec2::new(0.0, 5.0), Vec2::new(20.0, 5.0)];
+        assert_eq!(line_intersection_2d(horizontal, parallel), None);
     }
 }

@@ -2099,3 +2099,46 @@ pub struct MeasurementResult {
     /// `exact`, or `approximate` for an edge found again only by its pieces.
     pub status: &'static str,
 }
+
+/// How `drawing.views.align` aligns views relative to the reference view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignViewsMode {
+    /// Align view centres horizontally (same Y coordinate on paper).
+    Horizontal,
+    /// Align view centres vertically (same X coordinate on paper).
+    Vertical,
+}
+
+/// Parameters for `drawing.views.align`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AlignViewsParams {
+    /// The reference view whose centre X or Y the other views align to.
+    pub reference: ViewIdParam,
+    /// The views to move into alignment with the reference view (1 to 64).
+    pub views: Vec<ViewIdParam>,
+    /// Alignment axis: `horizontal` (same Y) or `vertical` (same X).
+    pub mode: AlignViewsMode,
+    /// Break parent alignment for child views before moving (default false).
+    #[serde(default)]
+    pub break_alignment: bool,
+}
+
+/// Result of `drawing.views.align`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AlignViewsResult {
+    /// The reference view id.
+    pub reference: String,
+    /// Alignment axis applied.
+    pub mode: AlignViewsMode,
+    /// View ids that moved.
+    pub aligned: Vec<String>,
+    /// Views now outside the sheet's drawing space.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<OutsideResult>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

@@ -1,0 +1,30 @@
+{
+  "en": {
+    "ui.drawing_align_views.done": "Aligned {count} view(s).",
+    "ui.drawing_align_views.need_two": "Select at least two views to align.",
+    "ui.drawing_annotations.aligned": "Aligned {count} annotation(s).",
+    "ui.drawing_annotations.need_three": "Select at least three notes or balloons to space.",
+    "ui.drawing_annotations.need_two": "Select at least two notes or balloons to align.",
+    "ui.drawing_annotations.spaced": "Spaced {count} annotation(s).",
+    "ui.drawing_auto_balloon.done": "Added {count} balloon(s).",
+    "ui.drawing_auto_balloon.none": "No unballooned parts found in the selected view.",
+    "ui.drawing_auto_balloon.select_view": "Select a view first to auto-balloon its parts.",
+    "ui.drawing_auxiliary.pick_edge": "Click an edge on a view to project an auxiliary view square to it.",
+    "ui.drawing_auxiliary.pick_side": "Click on the side of the edge where the auxiliary view goes.",
+    "ui.drawing_auxiliary.step_edge": "Select a straight edge on a view to define the auxiliary projection direction.",
+    "ui.drawing_auxiliary.title": "Auxiliary View",
+    "ui.drawing_dimension.tidy_done": "Tidied {count} dimension(s).",
+    "ui.drawing_dimension.tidy_select_view": "Select a view first to tidy its dimensions.",
+    "ui.drawing_hole_callout.none": "No Hole features found in this design.",
+    "ui.drawing_hole_callout.pick_edge": "Click a hole edge on a view to attach the callout leader.",
+    "ui.drawing_hole_callout.place": "Click on the sheet to place the hole callout.",
+    "ui.drawing_hole_callout.title": "Hole Callout",
+    "ui.drawing_hole_callout.unresolved": "This hole callout could not be resolved right now.",
+    "ui.drawing_leader.pick_anchor": "Click an edge or corner on a view to attach the leader.",
+    "ui.drawing_leader.place_text": "Click where the leader note text goes.",
+    "ui.drawing_table_edit.none": "Select a table or add one to the sheet first.",
+    "ui.drawing_weld.pick_edge": "Click an edge or face outline on a view to attach the weld symbol.",
+    "ui.drawing_weld.place_elbow": "Click where the weld symbol elbow goes.",
+    "ui.drawing_weld.title": "Weld Symbol"
+  }
+}

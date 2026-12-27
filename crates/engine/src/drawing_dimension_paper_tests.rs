@@ -2023,20 +2023,27 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     }
 
     // A shaft along x, radius 5, from x 0 to 40, and two faces seen edge-on: the line runs across them
-    // left of their left ends or right of their right ends, never between.
+    // left of their left ends or right of their right ends. A cylinder may also be dragged between its
+    // ends (arrows directly on the top and bottom walls); two faces stay outside.
     let shaft = read(&[[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [40.0, -5.0]], "10.00");
     let faces = DimensionKind::Faces { a: face(), b: face(), direction: LinearDirection::Aligned };
-    for kind in [DimensionKind::Cylinder { face: face() }, faces] {
+    for kind in [DimensionKind::Cylinder { face: face() }, faces.clone()] {
         let d = dimension(kind, 10.0, TextPlace::Centred);
         for p in [at(-15.0, 2.0), at(55.0, 20.0)] {
             assert!(off_the_line(&after(&d, &shaft, Drag::Line(p)), p) < 1e-9, "{p:?}");
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
-        assert_eq!(
-            dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM),
-            Err(NotDragged::BetweenEnds)
-        );
     }
+    let cyl = dimension(DimensionKind::Cylinder { face: face() }, 10.0, TextPlace::Centred);
+    assert_eq!(
+        dragged(&cyl, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM),
+        Ok((0.0, TextPlace::At([20.0, 0.0])))
+    );
+    let two_faces = dimension(faces, 10.0, TextPlace::Centred);
+    assert_eq!(
+        dragged(&two_faces, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM),
+        Err(NotDragged::BetweenEnds)
+    );
 
     // An angle and a cone, each with its vertex at the origin.
     let angle = DimensionKind::Angle { a: arm(), b: arm(), reading: Reading::Projected, other_side: false };

@@ -166,7 +166,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         marker(app, &draft, painter, at, first);
     }
     let candidate = point.and_then(|point| {
-        let hit = drawing_scene::hit(&views, point, 0.0)?;
+        let hit = drawing_scene::hit(&views, point, 5.0)?;
         let mut hovered = draft;
         if hovered.view != Some(hit.object) && !hovered.choose(app, hit.object) {
             return None;

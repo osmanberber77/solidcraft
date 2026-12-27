@@ -11,11 +11,13 @@ use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod auxiliary;
 pub(crate) mod balloon;
 pub(crate) mod breaks;
 pub(crate) mod browser;
 pub(crate) mod centre_line;
 pub(crate) mod centre_mark;
+pub(crate) mod centre_pick;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod drawing_settings;
@@ -23,7 +25,9 @@ pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
+pub(crate) mod hole_callout;
 pub(crate) mod insert_image;
+pub(crate) mod iso_fits;
 mod margins;
 pub(crate) mod note;
 mod panels;
@@ -33,9 +37,11 @@ pub(crate) mod print;
 mod revision_table;
 pub(crate) mod revision_tag;
 pub(crate) mod section;
+pub(crate) mod snap_index;
 pub(crate) mod table_window;
-mod templates;
+pub(crate) mod templates;
 mod view_bodies;
+pub(crate) mod weld;
 
 use panels::Tool;
 
@@ -51,6 +57,7 @@ pub struct State {
     note: Option<note::Draft>,
     revision_tag: Option<revision_tag::Draft>,
     gdt: Option<gdt::Draft>,
+    hole_callout: Option<hole_callout::Draft>,
     view_edit: Option<panels::ViewEdit>,
     /// The Drawing Browser's body rows (#30220): for each view whose Bodies row was open, the session, what the rows
     /// were read from and the bodies `drawing.view.inspect` listed (none when the view couldn't be read). Read again
@@ -58,6 +65,8 @@ pub struct State {
     browser_bodies: std::collections::HashMap<u64, (u64, view_bodies::ReadFrom, Option<std::sync::Arc<[view_bodies::Listed]>>)>,
     detail: Option<detail::Draft>,
     section: Option<section::Draft>,
+    auxiliary: Option<auxiliary::Draft>,
+    weld: Option<weld::Draft>,
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
@@ -73,6 +82,8 @@ pub struct State {
     balloon_edit: Option<balloon::Edit>,
     /// The picture Insert Image places next (#19031).
     image: Option<insert_image::Draft>,
+    /// Placed pitch-circle, centre-line angle, and thread-length dimension lines rendered on the sheet.
+    placed_centre_dims: Vec<centre_pick::PlacedCentreDim>,
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
     centre_line: Option<centre_line::Draft>,
     parts_list: Option<parts_list::Draft>,
@@ -148,9 +159,13 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.note = None;
         app.drawing_workspace.revision_tag = None;
         app.drawing_workspace.gdt = None;
+        app.drawing_workspace.hole_callout = None;
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.section = None;
+        app.drawing_workspace.auxiliary = None;
+        app.drawing_workspace.weld = None;
+    app.drawing_workspace.hole_callout = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.prefer_hidden_dimension = false;
@@ -409,6 +424,18 @@ pub(crate) fn placing_section(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Section)
 }
 
+pub(crate) fn placing_auxiliary(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Auxiliary)
+}
+
+pub(crate) fn placing_weld(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::Weld)
+}
+
+pub(crate) fn placing_hole_callout(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::HoleCallout)
+}
+
 pub(crate) fn placing_note(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Note(None))
 }
@@ -490,6 +517,13 @@ fn runs_for_the_sheet(id: &str) -> bool {
             | "drawing.revision_table"
             | "drawing.view.flat_pattern"
             | "drawing.dimension.from_model.planned"
+            | "drawing.table.edit.planned"
+            | "drawing.views.align"
+            | "drawing.balloon.auto"
+            | "drawing.annotations.align"
+            | "drawing.annotations.space"
+            | "drawing.dimension.tidy"
+            | "drawing.sheet_sketch"
     )
 }
 
@@ -498,6 +532,158 @@ fn runs_for_the_sheet(id: &str) -> bool {
 /// answer or what Model Dimensions added goes on the status line.
 fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
+    if id == "drawing.sheet_sketch" {
+        let Some(sheet) = active_sheet(app) else {
+            app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+            return;
+        };
+        if let Err(why) = app.run("drawing.sketch.create", serde_json::json!({"owner": encode(sheet)})) {
+            app.set_status(why, true);
+        }
+        return;
+    }
+    if id == "drawing.dimension.tidy" {
+        let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
+            app.set_status(tr!(app, "ui.drawing_dimension.tidy_select_view").to_string(), true);
+            return;
+        };
+        match app.run("drawing.dimension.tidy", serde_json::json!({"view": encode(view)})) {
+            Ok(reply) => {
+                let count = reply["tidied"].as_array().map_or(0, Vec::len).to_string();
+                app.set_status(tr!(app, "ui.drawing_dimension.tidy_done", count = &count), false);
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    if id == "drawing.annotations.align" || id == "drawing.annotations.space" {
+        let spacing = id == "drawing.annotations.space";
+        let items: Vec<(u64, [f64; 2])> = {
+            let Ok(drawing) = app.session.drawing("drawing.inspect") else {
+                app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+                return;
+            };
+            selected_objects(app)
+                .into_iter()
+                .filter_map(|obj| {
+                    if let Some(note) = drawing.notes.by_id(obj) {
+                        let o = note.anchor.view().and_then(|v| drawing.view_centre(v).ok()).unwrap_or(Vec2::ZERO);
+                        Some((obj, [o.x + note.at[0], o.y + note.at[1]]))
+                    } else if let Some(b) = drawing.balloons.by_id(obj) {
+                        let o = drawing.view_centre(b.view).ok()?;
+                        Some((obj, [o.x + b.at[0], o.y + b.at[1]]))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let min_count = if spacing { 3 } else { 2 };
+        if items.len() < min_count {
+            let msg = if spacing {
+                tr!(app, "ui.drawing_annotations.need_three").to_string()
+            } else {
+                tr!(app, "ui.drawing_annotations.need_two").to_string()
+            };
+            app.set_status(msg, true);
+            return;
+        }
+        let (min_x, max_x, min_y, max_y) = items.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+            |(min_x, max_x, min_y, max_y), (_, [x, y])| (min_x.min(*x), max_x.max(*x), min_y.min(*y), max_y.max(*y)),
+        );
+        let axis = if (max_x - min_x) >= (max_y - min_y) { "horizontal" } else { "vertical" };
+        let ids_json: Vec<String> = items.iter().map(|(obj, _)| encode(*obj)).collect();
+        match app.run(id, serde_json::json!({"annotations": ids_json, "axis": axis})) {
+            Ok(reply) => {
+                let count = reply["moved"].as_array().map_or(0, Vec::len).to_string();
+                let msg = if spacing {
+                    tr!(app, "ui.drawing_annotations.spaced", count = &count)
+                } else {
+                    tr!(app, "ui.drawing_annotations.aligned", count = &count)
+                };
+                app.set_status(msg, false);
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    if id == "drawing.views.align" {
+        let views: Vec<(u64, [f64; 2])> = {
+            let Ok(drawing) = app.session.drawing("drawing.inspect") else {
+                app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+                return;
+            };
+            selected_objects(app)
+                .into_iter()
+                .filter(|obj| drawing.view(*obj).is_some())
+                .filter_map(|obj| drawing.view_centre(obj).ok().map(|c| (obj, [c.x, c.y])))
+                .collect()
+        };
+        if views.len() < 2 {
+            app.set_status(tr!(app, "ui.drawing_align_views.need_two").to_string(), true);
+            return;
+        }
+        let (min_x, max_x, min_y, max_y) = views.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+            |(min_x, max_x, min_y, max_y), (_, [x, y])| (min_x.min(*x), max_x.max(*x), min_y.min(*y), max_y.max(*y)),
+        );
+        let mode = if (max_x - min_x) >= (max_y - min_y) { "horizontal" } else { "vertical" };
+        let reference = encode(views[0].0);
+        let others: Vec<String> = views[1..].iter().map(|(v, _)| encode(*v)).collect();
+        match app.run("drawing.views.align", serde_json::json!({"reference": reference, "views": others, "mode": mode})) {
+            Ok(reply) => {
+                let count = reply["aligned"].as_array().map_or(0, Vec::len).to_string();
+                app.set_status(tr!(app, "ui.drawing_align_views.done", count = &count), false);
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    if id == "drawing.balloon.auto" {
+        let Some(view) = crate::drawing_sheet_page::selected_drawing_view(app) else {
+            app.set_status(tr!(app, "ui.drawing_auto_balloon.select_view").to_string(), true);
+            return;
+        };
+        match app.run("drawing.balloon.auto", serde_json::json!({"view": encode(view)})) {
+            Ok(reply) => {
+                let n = reply["added"].as_array().map_or(0, Vec::len);
+                if n == 0 {
+                    app.set_status(tr!(app, "ui.drawing_auto_balloon.none").to_string(), false);
+                } else {
+                    let count = n.to_string();
+                    app.set_status(tr!(app, "ui.drawing_auto_balloon.done", count = &count), false);
+                }
+            }
+            Err(why) => app.set_status(why, true),
+        }
+        return;
+    }
+    if id == "drawing.table.edit.planned" {
+        let found = {
+            let Ok(drawing) = app.session.drawing("drawing.inspect") else {
+                app.set_status(app.tr("ui.drawing_ribbon.open_drawing_first").to_string(), true);
+                return;
+            };
+            let selected = selected_objects(app);
+            let from_selection = selected
+                .into_iter()
+                .find_map(|object| page_for(drawing, object).filter(|kind| matches!(*kind, "parts_list" | "revision_table")).map(|kind| (kind, object)));
+            from_selection.or_else(|| {
+                let sheet = active_sheet(app)?;
+                drawing
+                    .on_sheet(sheet)
+                    .tables
+                    .into_iter()
+                    .find_map(|table| page_for(drawing, table).map(|kind| (kind, table)))
+            })
+        };
+        match found {
+            Some((kind, table)) => edit_object(app, kind, table),
+            None => app.set_status(tr!(app, "ui.drawing_table_edit.none").to_string(), true),
+        }
+        return;
+    }
     if id == "drawing.view.flat_pattern" {
         if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
             app.set_status(why, true);
@@ -577,6 +763,9 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.view_edit = None;
     app.drawing_workspace.detail = None;
     app.drawing_workspace.section = None;
+    app.drawing_workspace.auxiliary = None;
+    app.drawing_workspace.weld = None;
+    app.drawing_workspace.hole_callout = None;
     app.drawing_workspace.detail_edit = None;
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
@@ -744,8 +933,8 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
     let command = match id {
         "drawing.view.base.planned" | "drawing.view.pictorial" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
-        "drawing.dimension" => "drawing.dimension.add",
-        "drawing.note" => "drawing.note.add",
+        "drawing.dimension" | "drawing.dimension.chain" => "drawing.dimension.add",
+        "drawing.note" | "drawing.leader" => "drawing.note.add",
         "drawing.gdt" => "drawing.gdt.frame.add",
         "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
@@ -753,6 +942,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.centre_line" => "drawing.center_line.add",
         "drawing.image" => "drawing.image.add",
+        "drawing.weld" => "drawing.manual_weld.add",
         "drawing.revision.tag.add.planned" => "drawing.revision.tag.add",
         command => command,
     };
@@ -780,6 +970,10 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.view.break" => {
             breaks::start(app);
             app.drawing_workspace.options = Some(Tool::Break);
+        }
+        "drawing.leader" => {
+            note::start_leader(app);
+            app.drawing_workspace.options = Some(Tool::Note(None));
         }
         "drawing.gdt" => {
             gdt::start(app, gdt::Kind::Frame, None);
@@ -1812,6 +2006,11 @@ fn floating_panel(app: &mut SolveApp, ui: &mut egui::Ui, left: bool, width: f32)
 }
 
 fn panel_title(app: &SolveApp) -> &'static str {
+    if let Some(Tool::Note(Some(id))) = app.drawing_workspace.options
+        && centre_pick::centre_dim_meta(app, id).is_some()
+    {
+        return tr!("ui.drawing_panel.dimension");
+    }
     app.drawing_workspace.options.map_or_else(|| tr!("cmd.drawing_sheet_set"), Tool::title)
 }
 
@@ -1909,6 +2108,18 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if app.drawing_workspace.options == Some(Tool::Section) {
         if section::panel(app, ui) {
+            close_panel(app);
+        }
+    } else if app.drawing_workspace.options == Some(Tool::Auxiliary) {
+        if auxiliary::panel(app, ui) {
+            close_panel(app);
+        }
+    } else if app.drawing_workspace.options == Some(Tool::Weld) {
+        if weld::panel(app, ui) {
+            close_panel(app);
+        }
+    } else if app.drawing_workspace.options == Some(Tool::HoleCallout) {
+        if hole_callout::panel(app, ui) {
             close_panel(app);
         }
     } else if app.drawing_workspace.options == Some(Tool::Export) {
