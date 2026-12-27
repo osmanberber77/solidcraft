@@ -30,8 +30,8 @@ use crate::params::bad;
 use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_dimension::ArrowResult;
 use crate::schema::drawing_note::{
-    AddParams, AnchorParam, BranchParam, BranchResult, BranchesSet, DeleteParams, DeleteResult, EditParams, EditResult, FieldResult, InspectParams,
-    NoteLayoutResult, NoteResult,
+    AddParams, AnchorParam, ArrangeAnnotationsParams, ArrangeAnnotationsResult, ArrangeAxis, BranchParam, BranchResult, BranchesSet, DeleteParams,
+    DeleteResult, EditParams, EditResult, FieldResult, InspectParams, NoteLayoutResult, NoteResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -44,6 +44,9 @@ const EDIT: &str = "drawing.note.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const INSPECT: &str = "drawing.note.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
+const ALIGN_ANN: &str = "drawing.annotations.align";
+const SPACE_ANN: &str = "drawing.annotations.space";
+const ARRANGE_ANN_CONTRACT: TypedContract<ArrangeAnnotationsParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Note", crate::checked!("drawing.note.add", add)).begins_edit()
@@ -99,6 +102,22 @@ pub static COMMANDS: &[CommandSpec] = &[
              leader, when status doesn't say}. A lost reference keeps the note and its text in place, without a leader. \
              Read-only; no model is evaluated.",
         ),
+    CommandSpec::new(ALIGN_ANN, "Align Annotations", crate::checked!("drawing.annotations.align", align_annotations)).begins_edit()
+        .at("DRAWING ANNOTATE", "ARRANGE")
+        .icon("drawing_align_annotations")
+        .in_drawing()
+        .doc_only()
+        .contract(&ARRANGE_ANN_CONTRACT)
+        .output(output_schema_for::<ArrangeAnnotationsResult>)
+        .params("annotations: [2 to 64 note or balloon ids]; axis: horizontal (same Y) or vertical (same X) → {axis, moved: [ids]}. Aligns selected notes and balloons to the first item's coordinate in one undo step."),
+    CommandSpec::new(SPACE_ANN, "Space Annotations", crate::checked!("drawing.annotations.space", space_annotations)).begins_edit()
+        .at("DRAWING ANNOTATE", "ARRANGE")
+        .icon("drawing_space_annotations")
+        .in_drawing()
+        .doc_only()
+        .contract(&ARRANGE_ANN_CONTRACT)
+        .output(output_schema_for::<ArrangeAnnotationsResult>)
+        .params("annotations: [3 to 64 note or balloon ids]; axis: horizontal or vertical → {axis, moved: [ids]}. Spaces selected notes and balloons evenly between the outermost two along the axis in one undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -456,3 +475,108 @@ pub(super) fn fields(values: &Values, content: &Content) -> Vec<FieldResult> {
 #[cfg(test)]
 #[path = "drawing_note_tests.rs"]
 mod tests;
+
+fn annotation_origin(d: &Drawing, id: u64) -> Option<(Vec2, Vec2)> {
+    if let Some(note) = d.notes.by_id(id) {
+        let origin = note.anchor.view().and_then(|v| d.view_centre(v).ok()).unwrap_or(Vec2::ZERO);
+        return Some((origin, Vec2::new(note.at[0], note.at[1])));
+    }
+    if let Some(balloon) = d.balloons.by_id(id) {
+        let origin = d.view_centre(balloon.view).ok()?;
+        return Some((origin, Vec2::new(balloon.at[0], balloon.at[1])));
+    }
+    None
+}
+
+fn set_annotation_pos(d: &mut Drawing, id: u64, origin: Vec2, sheet_pos: [f64; 2]) -> bool {
+    let rel = [sheet_pos[0] - origin.x, sheet_pos[1] - origin.y];
+    if let Some(at) = d.notes.index_of(id)
+        && let Some(note) = d.notes.get_mut(at).map(Arc::make_mut)
+    {
+        if (note.at[0] - rel[0]).abs() > 1e-6 || (note.at[1] - rel[1]).abs() > 1e-6 {
+            note.at = rel;
+            return true;
+        }
+        return false;
+    }
+    if let Some(at) = d.balloons.index_of(id)
+        && let Some(balloon) = d.balloons.get_mut(at).map(Arc::make_mut)
+    {
+        if (balloon.at[0] - rel[0]).abs() > 1e-6 || (balloon.at[1] - rel[1]).abs() > 1e-6 {
+            balloon.at = rel;
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+fn align_annotations(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: ArrangeAnnotationsParams = crate::schema::read(ALIGN_ANN, p)?;
+    if request.annotations.len() < 2 || request.annotations.len() > 64 {
+        return Err(bad(ALIGN_ANN, "annotations must hold 2 to 64 note or balloon ids"));
+    }
+    let d = s.drawing(ALIGN_ANN)?;
+    let mut items: Vec<(u64, Vec2, [f64; 2])> = Vec::with_capacity(request.annotations.len());
+    for ann in &request.annotations {
+        let id = ann.0;
+        let (origin, rel) = annotation_origin(d, id).ok_or_else(|| bad(ALIGN_ANN, format!("no note or balloon {}", ids::encode(id))))?;
+        items.push((id, origin, [origin.x + rel.x, origin.y + rel.y]));
+    }
+    let target = items[0].2;
+    let moved = s.edit_drawing(ALIGN_ANN, |d| {
+        let mut moved = Vec::new();
+        for &(id, origin, pos) in &items[1..] {
+            let next = match request.axis {
+                ArrangeAxis::Horizontal => [pos[0], target[1]],
+                ArrangeAxis::Vertical => [target[0], pos[1]],
+            };
+            if set_annotation_pos(d, id, origin, next) {
+                moved.push(ids::encode(id));
+            }
+        }
+        Ok(moved)
+    })?;
+    serde_json::to_value(ArrangeAnnotationsResult { axis: request.axis, moved, param_warnings: Vec::new() }).map_err(EngineError::from)
+}
+
+fn space_annotations(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: ArrangeAnnotationsParams = crate::schema::read(SPACE_ANN, p)?;
+    if request.annotations.len() < 3 || request.annotations.len() > 64 {
+        return Err(bad(SPACE_ANN, "annotations must hold 3 to 64 note or balloon ids"));
+    }
+    let d = s.drawing(SPACE_ANN)?;
+    let mut items: Vec<(u64, Vec2, [f64; 2])> = Vec::with_capacity(request.annotations.len());
+    for ann in &request.annotations {
+        let id = ann.0;
+        let (origin, rel) = annotation_origin(d, id).ok_or_else(|| bad(SPACE_ANN, format!("no note or balloon {}", ids::encode(id))))?;
+        items.push((id, origin, [origin.x + rel.x, origin.y + rel.y]));
+    }
+    let coord = |p: [f64; 2]| match request.axis {
+        ArrangeAxis::Horizontal => p[0],
+        ArrangeAxis::Vertical => p[1],
+    };
+    items.sort_by(|a, b| coord(a.2).total_cmp(&coord(b.2)));
+    let first = coord(items[0].2);
+    let last = coord(items[items.len() - 1].2);
+    let count = items.len();
+    let step = (last - first) / ((count - 1) as f64);
+    let moved = s.edit_drawing(SPACE_ANN, |d| {
+        let mut moved = Vec::new();
+        for (i, &(id, origin, pos)) in items.iter().enumerate() {
+            if i == 0 || i == count - 1 {
+                continue;
+            }
+            let val = first + step * (i as f64);
+            let next = match request.axis {
+                ArrangeAxis::Horizontal => [val, pos[1]],
+                ArrangeAxis::Vertical => [pos[0], val],
+            };
+            if set_annotation_pos(d, id, origin, next) {
+                moved.push(ids::encode(id));
+            }
+        }
+        Ok(moved)
+    })?;
+    serde_json::to_value(ArrangeAnnotationsResult { axis: request.axis, moved, param_warnings: Vec::new() }).map_err(EngineError::from)
+}

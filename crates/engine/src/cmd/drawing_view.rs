@@ -94,7 +94,7 @@ use crate::drawing_view::{
 };
 use crate::params::bad;
 use crate::schema::drawing_view::{
-    AccuracyResult, AlongParam, AngleFromParam, AuxiliaryMode, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult,
+    AccuracyResult, AlignViewsMode, AlignViewsParams, AlignViewsResult, AlongParam, AngleFromParam, AuxiliaryMode, AuxiliaryParams, AxonometryParam, BaseParams, BoxResult, ChoicesResult,
     ConfigurationParam, ConfigurationResult, CopyParams, CreateResult, DPI_RANGE, DetailBoundaryParam, DetailParams, DrawnJointResult,
     DrawnRowResult, EditParams, EditResult, ExplodedParam, ExtentsResult, FlatAlignment, FlatAlignmentAxis, FlatParams, FromResult, HiddenBodyParam,
     InspectParams, InspectResult, LabelResult, LabelSet, LineResult, LinesStatusResult, MeasureParam, MeasurementResult, MoveParams, OutsideResult,
@@ -114,6 +114,8 @@ const EDIT: &str = "drawing.view.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const DRAG: &str = "drawing.view.move";
 const DRAG_CONTRACT: TypedContract<ViewMoveParams> = TypedContract::new();
+const ALIGN: &str = "drawing.views.align";
+const ALIGN_CONTRACT: TypedContract<AlignViewsParams> = TypedContract::new();
 const MOVE: &str = "drawing.view.move_to_sheet";
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 const COPY: &str = "drawing.view.copy_to_sheet";
@@ -222,6 +224,20 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "to_mm: [x, y] for its centre; ",
             "break_alignment?: place a view lined up with its parent apart (default false: it takes only its free axis) → {view, place, centre_mm, followers: the views lined up with it that went with it, outside: [{view, boundary_mm, unmeasured?}], those now outside the sheet's drawing space}. One undo step, no model evaluated; ",
             "a move to where it is makes no step.",
+        )),
+    CommandSpec::new(ALIGN, "Align Views", crate::checked!("drawing.views.align", align_views)).begins_edit()
+        .at("DRAWING LAYOUT", "ARRANGE")
+        .icon("drawing_align_views")
+        .in_drawing()
+        .doc_only()
+        .contract(&ALIGN_CONTRACT)
+        .output(output_schema_for::<AlignViewsResult>)
+        .params(concat!(
+            "reference: a saved view's id or name; ",
+            "views: [1 to 64 view ids or names] to align to it; ",
+            "mode: horizontal (match Y centre) or vertical (match X centre); ",
+            "break_alignment?: true to break parent alignment first (default false) → ",
+            "{reference, mode, aligned: [ids moved], outside?: [{view, boundary_mm, unmeasured?}]}. One undo step; no model evaluated.",
         )),
     CommandSpec::new(MOVE, "Move View to Sheet", crate::checked!("drawing.view.move_to_sheet", move_to_sheet)).begins_edit()
         .icon("move")
@@ -1549,6 +1565,58 @@ fn move_view(s: &mut Session, p: &Value) -> Result<Value> {
     let outside = outside_results(crate::drawing_view::outside(s, d, &moved, DRAG)?);
     let followers = moved.iter().skip(1).map(|v| ids::encode(*v)).collect();
     let reply = ViewMoveResult { view: ids::encode(id), place, centre_mm: [centre.x, centre.y], followers, outside, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+fn align_views(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: AlignViewsParams = crate::schema::read(ALIGN, p)?;
+    if request.views.is_empty() || request.views.len() > 64 {
+        return Err(bad(ALIGN, "views must hold 1 to 64 views"));
+    }
+    let reference = request.reference.resolve(s, ALIGN)?;
+    let mut targets = Vec::with_capacity(request.views.len());
+    for view in &request.views {
+        let id = view.resolve(s, ALIGN)?;
+        if id != reference && !targets.contains(&id) {
+            targets.push(id);
+        }
+    }
+    if targets.is_empty() {
+        return Err(bad(ALIGN, "give at least one view other than the reference to align"));
+    }
+    let d = s.drawing(ALIGN)?;
+    let ref_centre = d.view_centre(reference).map_err(|e| bad(ALIGN, e.to_string()))?;
+    let ref_sheet = find(d, reference, ALIGN)?.sheet;
+    for &id in &targets {
+        let sheet = find(d, id, ALIGN)?.sheet;
+        if sheet != ref_sheet {
+            return Err(bad(ALIGN, format!("view {} is on another sheet than the reference view", ids::encode(id))));
+        }
+    }
+    let mut aligned = Vec::new();
+    let moved_ids = s.edit_drawing(ALIGN, |d| {
+        let mut all_moved = Vec::new();
+        for &id in &targets {
+            let centre = d.view_centre(id).map_err(|e| bad(ALIGN, e.to_string()))?;
+            let to = match request.mode {
+                AlignViewsMode::Horizontal => [centre.x, ref_centre.y],
+                AlignViewsMode::Vertical => [ref_centre.x, centre.y],
+            };
+            if (to[0] - centre.x).abs() > 1e-6 || (to[1] - centre.y).abs() > 1e-6 {
+                let moved = d.move_view(id, to.into(), request.break_alignment).map_err(|e| bad(ALIGN, e.to_string()))?;
+                aligned.push(ids::encode(id));
+                for m in moved {
+                    if !all_moved.contains(&m) {
+                        all_moved.push(m);
+                    }
+                }
+            }
+        }
+        Ok(all_moved)
+    })?;
+    let d = s.drawing(ALIGN)?;
+    let outside = outside_results(crate::drawing_view::outside(s, d, &moved_ids, ALIGN)?);
+    let reply = AlignViewsResult { reference: ids::encode(reference), mode: request.mode, aligned, outside, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 

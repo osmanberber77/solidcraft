@@ -33,6 +33,8 @@ const REMOVE_CIRCLE: &str = "drawing.center_circle.remove";
 pub(super) struct Draft {
     overshoot: String,
     picks: Option<Picks>,
+    /// First straight or silhouette line picked for a two-line bisector centre line.
+    bisector_first: Option<(u64, Picked)>,
     /// Why the last change to the set was refused, shown until the set changes.
     refused: Option<String>,
 }
@@ -41,7 +43,7 @@ impl Default for Draft {
     fn default() -> Self {
         // A length on paper, so in millimetres whatever the design's unit: #16132's tests and
         // ours draw the lines 2 mm past the rim.
-        Self { overshoot: "2 mm".into(), picks: None, refused: None }
+        Self { overshoot: "2 mm".into(), picks: None, bisector_first: None, refused: None }
     }
 }
 
@@ -87,26 +89,143 @@ pub(crate) fn on_sheet(
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, hole))) if super::centre_mark::markable(app, view, &hole) => click_hole(app, &mut draft, (sheet, view), hole),
+            Ok(Some((view, hole))) if super::centre_mark::markable(app, view, &hole) => {
+                draft.bisector_first = None;
+                click_hole(app, &mut draft, (sheet, view), hole);
+            }
+            Ok(Some((view, picked))) if matches!(picked.shape, edge_pick::Shape::Straight(_)) => {
+                let picked = edge_pick::with_outline(app, view, picked);
+                click_bisector_line(app, &mut draft, view, picked);
+            }
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
-    // The hole a click would take is shaded before the click: a round edge of the set's view,
-    // not in the set yet.
-    let view = draft.picks.as_ref().map(|picks| picks.view);
-    if let Some((on, hole)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && super::centre_mark::markable(app, on, &hole)
+    // Highlight hover for holes or straight/silhouette bisector lines.
+    let view = draft.picks.as_ref().map(|picks| picks.view).or_else(|| draft.bisector_first.as_ref().map(|(v, _)| *v));
+    if let Some((on, hovered)) = edge_pick::hovered(app, at, sheet, point, band, true)
         && view.is_none_or(|view| view == on)
-        && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hole)))
     {
-        edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
+        if super::centre_mark::markable(app, on, &hovered)
+            && !draft.picks.as_ref().is_some_and(|picks| picks.holes.iter().any(|picked| picked.same(&hovered)))
+        {
+            edge_pick::paint_pick(painter, at, hovered.shape, &hovered.stroke);
+        } else if draft.picks.is_none()
+            && matches!(hovered.shape, edge_pick::Shape::Straight(_))
+            && !draft.bisector_first.as_ref().is_some_and(|(_, first)| first.same(&hovered))
+        {
+            edge_pick::paint_pick(painter, at, hovered.shape, &hovered.stroke);
+            if let Some((_, first)) = &draft.bisector_first
+                && let (edge_pick::Shape::Straight([a0, a1]), edge_pick::Shape::Straight([b0, b1])) = (first.shape, hovered.shape)
+            {
+                let (m0, m1) = bisector_segment([a0, a1], [b0, b1]);
+                let stroke = egui::Stroke::new(1.5, solidcraft_theme::Tokens::get().accent);
+                painter.line_segment([at.screen(m0), at.screen(m1)], stroke);
+            }
+        }
+    }
+    if let Some((_, first)) = &draft.bisector_first {
+        edge_pick::paint_pick(painter, at, first.shape, &first.stroke);
     }
     for hole in draft.picks.iter().flat_map(|picks| &picks.holes) {
         edge_pick::paint_pick(painter, at, hole.shape, &hole.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
+}
+
+/// Handles clicking a straight edge or cylinder silhouette to create a two-line bisector centre line.
+fn click_bisector_line(app: &mut SolveApp, draft: &mut Draft, view: u64, picked: Picked) {
+    if draft.picks.is_some() {
+        app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true);
+        return;
+    }
+    // Cylinder silhouette line already knows its exact 3D axis endpoints via its two rim centres.
+    if let Some([rim_a, rim_b]) = picked.ends {
+        let overshoot = overshoot_mm(&app.session.doc, &draft.overshoot).unwrap_or(2.0);
+        let params = json!({
+            "view": ids::encode(view),
+            "a": picked.centre_of(rim_a),
+            "b": picked.centre_of(rim_b),
+            "overshoot_mm": overshoot,
+        });
+        match app.run("drawing.center_line.add", params) {
+            Ok(_) => {
+                draft.bisector_first = None;
+                draft.refused = None;
+            }
+            Err(why) => {
+                app.set_status(why.clone(), true);
+                draft.refused = Some(why);
+            }
+        }
+        return;
+    }
+    let Some((first_view, first)) = draft.bisector_first.take() else {
+        draft.bisector_first = Some((view, picked));
+        draft.refused = None;
+        return;
+    };
+    if first_view != view || first.same(&picked) {
+        draft.bisector_first = Some((view, picked));
+        return;
+    }
+    let overshoot = match overshoot_mm(&app.session.doc, &draft.overshoot) {
+        Ok(mm) => mm,
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
+            return;
+        }
+    };
+    let (Some(line_a), Some(line_b)) = (edge_endpoints_3d(app, &first), edge_endpoints_3d(app, &picked)) else {
+        draft.bisector_first = None;
+        app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true);
+        return;
+    };
+    let (a3, b3) = bisector_endpoints_3d(line_a, line_b);
+    let params = json!({
+        "view": ids::encode(view),
+        "a": {"point": [a3.x, a3.y, a3.z], "path": first.path},
+        "b": {"point": [b3.x, b3.y, b3.z], "path": picked.path},
+        "overshoot_mm": overshoot,
+    });
+    match app.run("drawing.center_line.add", params) {
+        Ok(_) => draft.refused = None,
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
+        }
+    }
+}
+
+fn edge_endpoints_3d(app: &SolveApp, picked: &Picked) -> Option<[solidcraft_kernel::api::record::Vec3; 2]> {
+    if !matches!(picked.of, edge_pick::Of::Edge(_)) {
+        return None;
+    }
+    let pick = solidcraft_engine::doc::drawing::dimension::EdgePick::Index { body: picked.body.clone(), index: picked.edge()["index"].as_u64()? as usize };
+    let line = app.session.doc.edge_line(&app.session.model, &pick, &picked.path).ok()?;
+    Some([*line.first()?, *line.last()?])
+}
+
+fn bisector_endpoints_3d(
+    a: [solidcraft_kernel::api::record::Vec3; 2],
+    b: [solidcraft_kernel::api::record::Vec3; 2],
+) -> (solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3) {
+    use solidcraft_engine::geom::Vec3Geom;
+    use solidcraft_kernel::api::record::Vec3;
+    let (b0, b1) = if (a[1] - a[0]).dot(b[1] - b[0]) < 0.0 { (b[1], b[0]) } else { (b[0], b[1]) };
+    let mid = |p: Vec3, q: Vec3| Vec3::new((p.x + q.x) * 0.5, (p.y + q.y) * 0.5, (p.z + q.z) * 0.5);
+    (mid(a[0], b0), mid(a[1], b1))
+}
+
+fn bisector_segment(a: [Vec2; 2], b: [Vec2; 2]) -> (Vec2, Vec2) {
+    let dax = a[1].x - a[0].x;
+    let day = a[1].y - a[0].y;
+    let dbx = b[1].x - b[0].x;
+    let dby = b[1].y - b[0].y;
+    let (b0, b1) = if dax * dbx + day * dby < 0.0 { (b[1], b[0]) } else { (b[0], b[1]) };
+    (Vec2::new((a[0].x + b0.x) * 0.5, (a[0].y + b0.y) * 0.5), Vec2::new((a[1].x + b1.x) * 0.5, (a[1].y + b1.y) * 0.5))
 }
 
 /// A click on a hole of view `view` on sheet `sheet`: a hole of the set leaves it, any other joins

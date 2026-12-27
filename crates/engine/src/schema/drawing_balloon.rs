@@ -186,3 +186,34 @@ pub struct BalloonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// What `drawing.balloon.auto` takes: automatically place balloons for every unballooned
+/// component occurrence drawn in `view`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AutoParams {
+    /// The view whose placed component occurrences should be ballooned.
+    pub view: ViewIdParam,
+    /// Distance outside the view boundary on paper, in millimetres (default 12.0, 2..=100).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub offset_mm: Option<f64>,
+    /// The parts list the balloons read. Left out, uses the sheet's or drawing's only list.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TableIdParam")]
+    pub parts_list: Option<TableIdParam>,
+}
+
+/// What `drawing.balloon.auto` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AutoResult {
+    pub view: String,
+    /// Ids of the newly added balloons.
+    pub added: Vec<String>,
+    /// Number of placed occurrences skipped (already ballooned, reference, or no resolvable edge).
+    pub skipped: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

@@ -8319,3 +8319,25 @@ fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
     assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
     assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }
+
+#[test]
+fn aligning_views_matches_reference_axis_and_is_undoable() {
+    let mut s = block();
+    run(&mut s, "drawing.create", json!({}));
+    let a = ids::decode(run(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [80.0, 120.0]}))["view"].as_str().unwrap()).unwrap();
+    let b = ids::decode(run(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [200.0, 80.0]}))["view"].as_str().unwrap()).unwrap();
+
+    let aligned = run(&mut s, ALIGN, json!({"reference": ids::encode(a), "views": [ids::encode(b)], "mode": "horizontal"}));
+    assert_eq!(aligned["aligned"], json!([ids::encode(b)]));
+    let b_after = s.drawing("test").unwrap().view_centre(b).unwrap();
+    assert!((b_after.x - 200.0).abs() < 1e-6 && (b_after.y - 120.0).abs() < 1e-6, "{b_after:?}");
+
+    run(&mut s, "edit.undo", json!({}));
+    let b_undone = s.drawing("test").unwrap().view_centre(b).unwrap();
+    assert!((b_undone.y - 80.0).abs() < 1e-6, "{b_undone:?}");
+
+    let vertical = run(&mut s, ALIGN, json!({"reference": ids::encode(a), "views": [ids::encode(b)], "mode": "vertical"}));
+    assert_eq!(vertical["aligned"], json!([ids::encode(b)]));
+    let b_vert = s.drawing("test").unwrap().view_centre(b).unwrap();
+    assert!((b_vert.x - 80.0).abs() < 1e-6 && (b_vert.y - 80.0).abs() < 1e-6, "{b_vert:?}");
+}

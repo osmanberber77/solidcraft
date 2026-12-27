@@ -22,7 +22,7 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// How far the pointer moves on paper, in screen points, before what is under it is looked up again
 /// (and the Dimension tool's preview, or a dragged dimension, laid out again).
-pub(crate) const RELAYOUT_PX: f64 = 1.0;
+pub(crate) const RELAYOUT_PX: f64 = 3.0;
 
 /// What a click would pick where the pointer is, looked up once for each place the pointer rests:
 /// it is shaded before the click, as a sketch shades the curve under the pointer.
@@ -145,6 +145,32 @@ pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
     Shape::Straight([lo, hi])
 }
 
+/// How close (in screen pixels) the pointer must be to an endpoint, midpoint or center to snap.
+pub(crate) const SNAP_RADIUS_PX: f64 = 8.0;
+
+/// Paints a crisp `×` marker for a virtual sharp (intersection of two non-parallel straight edges).
+pub(crate) fn paint_virtual_sharp(painter: &egui::Painter, at: OnScreen, pos: Vec2) {
+    let center = at.screen(pos);
+    let r = 5.5_f32;
+    let stroke = egui::Stroke::new(1.8, Tokens::get().accent);
+    painter.line_segment([egui::pos2(center.x - r, center.y - r), egui::pos2(center.x + r, center.y + r)], stroke);
+    painter.line_segment([egui::pos2(center.x - r, center.y + r), egui::pos2(center.x + r, center.y - r)], stroke);
+}
+
+/// Intersection of two infinite 2D lines through segments `a` and `b`, or `None` when parallel.
+pub(crate) fn line_intersection_2d(a: [Vec2; 2], b: [Vec2; 2]) -> Option<Vec2> {
+    let da = Vec2::new(a[1].x - a[0].x, a[1].y - a[0].y);
+    let db = Vec2::new(b[1].x - b[0].x, b[1].y - b[0].y);
+    let denom = da.x * db.y - da.y * db.x;
+    let scale = (da.len() * db.len()).max(1e-12);
+    if denom.abs() <= 1e-6 * scale {
+        return None;
+    }
+    let ab = Vec2::new(b[0].x - a[0].x, b[0].y - a[0].y);
+    let t = (ab.x * db.y - ab.y * db.x) / denom;
+    Some(Vec2::new(a[0].x + da.x * t, a[0].y + da.y * t))
+}
+
 impl Picked {
     fn index(&self) -> usize {
         match self.of {
@@ -161,6 +187,11 @@ impl Picked {
 
     pub(super) fn centre(&self) -> Value {
         self.centre_of(self.index())
+    }
+
+    /// The midpoint of this pick's straight edge, placed as this pick is.
+    pub(super) fn midpoint(&self) -> Value {
+        json!({"midpoint": {"body": self.body, "index": self.index()}, "path": self.path})
     }
 
     /// The centre of edge `edge` of this pick's body, placed as this pick is.

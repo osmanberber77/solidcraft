@@ -826,7 +826,22 @@ fn pieces(
         }
         // The tube's circle on the view, as an arc's radius.
         (DimensionKind::Torus { .. }, &[centre, start, mid, end]) => Some(vec![radial(centre, [start, mid, end], false, offset, place, text())?]),
-        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text()),
+        (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1]) => {
+            if let (Some(at), true) = (at_of(place), offset.abs() <= 1e-6) {
+                let square = (a1 - a0).normalized().or_else(|| (b1 - b0).normalized()).map_or(b0 - a0, Vec2::perp);
+                let coords = LineCoords::forward(LinearDirection::Aligned, square)?;
+                let t = coords.across(at);
+                let project_at = |[p0, p1]: [Vec2; 2]| {
+                    let (t0, t1) = (coords.across(p0), coords.across(p1));
+                    let denom = t1 - t0;
+                    if denom.abs() <= 1e-9 { p0 } else { p0 + (p1 - p0) * ((t - t0) / denom).clamp(0.0, 1.0) }
+                };
+                let (p, q) = (project_at([a0, a1]), project_at([b0, b1]));
+                Some(vec![linear(p, q, coords, 0.0, place, text())])
+            } else {
+                across([a0, a1], [b0, b1], LinearDirection::Aligned, offset, place, text())
+            }
+        }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1]) => {
             across([a0, a1], [b0, b1], *direction, offset, place, text())
         }
@@ -946,7 +961,16 @@ pub(crate) fn dragged_with(
             linear_dragged(a, b, coords, place, &sizes, drag, half)
         }
         (DimensionKind::Cylinder { .. }, &[a0, a1, b0, b1], _) => {
-            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, &sizes, drag, half)
+            across_dragged([a0, a1], [b0, b1], LinearDirection::Aligned, place, &sizes, drag, half).or_else(|err| {
+                if err == NotDragged::BetweenEnds {
+                    let p = match drag {
+                        Drag::Text(p) | Drag::Line(p) => p,
+                    };
+                    Ok((0.0, TextPlace::At([p.x, p.y])))
+                } else {
+                    Err(err)
+                }
+            })
         }
         (DimensionKind::Silhouettes { direction, .. } | DimensionKind::Faces { direction, .. }, &[a0, a1, b0, b1], _) => {
             across_dragged([a0, a1], [b0, b1], *direction, place, &sizes, drag, half)

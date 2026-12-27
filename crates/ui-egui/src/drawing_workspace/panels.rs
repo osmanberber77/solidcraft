@@ -45,6 +45,9 @@ pub(super) enum Tool {
     /// The Detail View tool, or the card of a placed detail view.
     Detail(Option<u64>),
     Section,
+    Auxiliary,
+    Weld,
+    HoleCallout,
     Break,
 }
 
@@ -61,7 +64,7 @@ impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Auxiliary | Self::Weld | Self::HoleCallout | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -80,8 +83,8 @@ impl Tool {
             "drawing.view.base" | "drawing.view.base.planned" | "drawing.view.pictorial" => Some(Self::Base),
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
-            "drawing.dimension" => Some(Self::Dimension(None)),
-            "drawing.note" => Some(Self::Note(None)),
+            "drawing.dimension" | "drawing.dimension.chain" => Some(Self::Dimension(None)),
+            "drawing.note" | "drawing.leader" => Some(Self::Note(None)),
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
@@ -93,6 +96,9 @@ impl Tool {
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
             "drawing.view.section" | "drawing.view.section.planned" => Some(Self::Section),
+            "drawing.view.auxiliary" | "drawing.view.auxiliary.planned" => Some(Self::Auxiliary),
+            "drawing.weld" | "drawing.manual_weld.add" => Some(Self::Weld),
+            "drawing.hole_callout" | "drawing.hole_callout.planned" => Some(Self::HoleCallout),
             "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
@@ -117,6 +123,9 @@ impl Tool {
             Self::Detail(None) => tr!("ui.drawing_detail.title"),
             Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
             Self::Section => tr!("ui.drawing_section.title"),
+            Self::Auxiliary => tr!("ui.drawing_auxiliary.title"),
+            Self::Weld => tr!("ui.drawing_weld.title"),
+            Self::HoleCallout => tr!("ui.drawing_hole_callout.title"),
             Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
@@ -199,6 +208,9 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::Export
         | Tool::Detail(_)
         | Tool::Section
+        | Tool::Auxiliary
+        | Tool::Weld
+        | Tool::HoleCallout
         | Tool::Break => {}
     }
 }
@@ -721,9 +733,16 @@ pub(super) struct DimensionEdit {
     role: usize,
     /// The tolerance's choice and fields, as [`tolerance_fields`] gives them.
     tolerance: ToleranceFields,
+    /// Whether a radial/diameter dimension is shown as a diameter (`Some(true)`), radius (`Some(false)`),
+    /// or not applicable (`None`).
+    diameter: Option<bool>,
     /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
     /// `EndStyle::ALL`.
     ends: [usize; 2],
+    /// Live measured nominal value in mm, fetched once from `drawing.dimension.inspect` for ISO 286 fit previews.
+    nominal_mm: Option<f64>,
+    /// 0 = Fit only, 1 = Fit + deviations, 2 = Fit + limits.
+    fit_display: usize,
 }
 
 /// A tolerance as the dimension editor shows and takes it: the choice (0 none, 1 deviations, 2
@@ -856,22 +875,43 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionRole::Exact => 2,
         };
         let ends = [item.first_end, item.second_end].map(ends_choice);
+        let diameter = match item.kind {
+            DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. } => Some(diameter),
+            _ => None,
+        };
         let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
-        Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind)))
+        Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind), diameter, item.last_good))
     });
-    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown)) = placed else {
+    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown, diameter, last_good)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
-    let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
-        dimension: selected,
-        offset: format!("{offset} mm"),
-        decimals,
-        reading: reading.unwrap_or(0),
-        text: text.clone(),
-        role,
-        tolerance: tolerance.clone(),
-        ends,
+    let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| {
+        let nominal_mm = last_good.or_else(|| {
+            app.session
+                .execute("drawing.dimension.inspect", &json!({"dimension": ids::encode(selected)}))
+                .ok()
+                .and_then(|res| res["value"].as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+        DimensionEdit {
+            dimension: selected,
+            offset: format!("{offset} mm"),
+            decimals,
+            reading: reading.unwrap_or(0),
+            text: text.clone(),
+            role,
+            tolerance: tolerance.clone(),
+            diameter,
+            ends,
+            nominal_mm,
+            fit_display: if text.contains('(') && text.contains('/') {
+                1
+            } else {
+                0
+            },
+        }
     });
+    let nominal_mm = edit.nominal_mm;
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
             segments(
@@ -883,6 +923,12 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         });
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.layout"));
         ui_kit::text_row(ui, tr!("ui.drawing_panel.offset"), &mut edit.offset, "mm");
+        if let Some(is_diam) = edit.diameter.as_mut() {
+            let modes = [tr!("ui.drawing_dimension_tool.radial_diameter"), tr!("ui.drawing_dimension_tool.radial_radius")];
+            let mut chosen = usize::from(!*is_diam);
+            ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.radial_mode"), "drawing:dimension:radial_mode", &mut chosen, &modes);
+            *is_diam = chosen == 0;
+        }
         if reading.is_some() {
             let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
@@ -927,7 +973,39 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
                         ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
                     }
                     3 => {
+                        let mut preset = super::iso_fits::COMMON_FITS.iter().position(|c| *c == fields.first.trim()).unwrap_or(1);
+                        let before_preset = preset;
+                        let before_fit = fields.first.clone();
+                        let before_display = edit.fit_display;
+                        ui_kit::choice_row(ui, "ISO 286", "drawing:dimension:fit_preset", &mut preset, super::iso_fits::COMMON_FITS);
+                        if preset != before_preset
+                            && let Some(code) = super::iso_fits::COMMON_FITS.get(preset)
+                        {
+                            fields.first = (*code).to_string();
+                        }
                         ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
+                        ui_kit::choice_row(
+                            ui,
+                            "Fit display",
+                            "drawing:dimension:fit_display",
+                            &mut edit.fit_display,
+                            &["Fit only (H7)", "Fit + deviations", "Fit + limits"],
+                        );
+                        if let Some(nominal) = nominal_mm
+                            && let Some((up, lo)) = super::iso_fits::deviations_mm(&fields.first, nominal)
+                        {
+                            let dev_pair = super::iso_fits::format_pair(up, lo);
+                            let lim_pair = super::iso_fits::format_limits(nominal, up, lo);
+                            let tol_mm = (up - lo).abs();
+                            ui.label(egui::RichText::new(format!("Δ {dev_pair} · Limits {lim_pair} · IT {tol_mm:.3} mm")).small());
+                            if preset != before_preset || fields.first != before_fit || edit.fit_display != before_display {
+                                edit.text = match edit.fit_display {
+                                    1 => format!("{{value}} {dev_pair}"),
+                                    2 => format!("{{value}} {lim_pair}"),
+                                    _ => String::new(),
+                                };
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -957,6 +1035,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if edit.decimals != decimals {
         set.insert("decimals".into(), json!(edit.decimals));
+    }
+    if let (Some(now), Some(was)) = (edit.diameter, diameter)
+        && now != was
+    {
+        set.insert("diameter".into(), json!(now));
     }
     if reading.is_some_and(|now| now != edit.reading) {
         set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));

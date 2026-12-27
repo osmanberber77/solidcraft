@@ -899,13 +899,35 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::drawing_workspace::section::on_sheet(app, &painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
+    let placing_auxiliary = owns_tools && crate::drawing_workspace::placing_auxiliary(app);
+    if placing_auxiliary {
+        crate::drawing_workspace::auxiliary::follow_sheet(app, sheet);
+        if let Some(point) = hover {
+            let clicked = response.clicked() && !response.double_clicked();
+            crate::drawing_workspace::auxiliary::on_sheet(app, &painter, at, sheet, point, HOVER_BAND / at.scale, clicked);
+        }
+    }
+    let placing_weld = owns_tools && crate::drawing_workspace::placing_weld(app);
+    if placing_weld {
+        crate::drawing_workspace::weld::follow_sheet(app, sheet);
+        if let Some(point) = hover {
+            let clicked = response.clicked() && !response.double_clicked();
+            crate::drawing_workspace::weld::on_sheet(app, &painter, at, sheet, point, HOVER_BAND / at.scale, clicked);
+        }
+    }
+    let placing_hole_callout = owns_tools && crate::drawing_workspace::placing_hole_callout(app);
+    if placing_hole_callout && let Some(point) = hover {
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::hole_callout::on_sheet(app, &painter, at, sheet, point, HOVER_BAND / at.scale, clicked);
+    }
+    crate::drawing_workspace::centre_pick::paint_placed(app, &painter, at, sheet);
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
     if placing_break {
         crate::drawing_workspace::breaks::on_sheet(app, &painter, at, &view, sheet, hover, response.clicked() && !response.double_clicked());
     }
     let placing_note = owns_tools && crate::drawing_workspace::placing_note(app);
     if placing_note && let Some(point) = hover {
-        crate::drawing_workspace::note::on_sheet(app, &painter, at, point, sheet, response.clicked());
+        crate::drawing_workspace::note::on_sheet(app, &painter, at, point, sheet, HOVER_BAND / at.scale, response.clicked());
     }
     // Read before the tool runs, as the note's: the click that places a list opens its panel, and
     // isn't the sheet's own click too.
@@ -989,6 +1011,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let placing = placing
         || placing_detail
         || placing_section
+        || placing_auxiliary
+        || placing_weld
+        || placing_hole_callout
         || placing_break
         || placing_note
         || placing_parts_list

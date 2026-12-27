@@ -325,3 +325,32 @@ pub struct FieldResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
+
+/// Axis for `drawing.annotations.align` and `drawing.annotations.space`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrangeAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Parameters for `drawing.annotations.align` and `drawing.annotations.space`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ArrangeAnnotationsParams {
+    /// Ids of the annotations (notes or balloons) to arrange.
+    pub annotations: Vec<NoteIdParam>,
+    /// Axis: `horizontal` or `vertical`.
+    pub axis: ArrangeAxis,
+}
+
+/// Reply for `drawing.annotations.align` and `drawing.annotations.space`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ArrangeAnnotationsResult {
+    pub axis: ArrangeAxis,
+    /// Ids of the annotations whose positions changed.
+    pub moved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

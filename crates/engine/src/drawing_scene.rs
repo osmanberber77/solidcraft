@@ -1052,7 +1052,14 @@ fn break_frame(s: &Session, drawing: u64, sheet: u64, id: u64) -> Option<BreakFr
     let d = s.drawing(CMD).ok()?;
     let view = d.view(id)?;
     let cache = &s.drawing_scenes;
-    if d.id != drawing || cache.drawing != Some(drawing) || view.sheet != sheet || !matches!(view.kind, ViewKind::Base { .. }) {
+    if d.id != drawing
+        || cache.drawing != Some(drawing)
+        || view.sheet != sheet
+        || !matches!(
+            view.kind,
+            ViewKind::Base { .. } | ViewKind::Projected { .. } | ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. }
+        )
+    {
         return None;
     }
     let found = cache.views.get(&id)?;
